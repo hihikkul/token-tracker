@@ -176,7 +176,7 @@ def make_handler(engine):
             if path == '/api/update':
                 try:
                     latest = updater.check()
-                    mode = 'download' if updater.is_frozen() else 'install'  # git clones update with git pull
+                    mode = 'download' if updater.is_frozen() and not updater.can_self_update() else 'install'
                     instructions = None
                     if not getattr(engine, 'update_callback', None):
                         mode = 'manual'

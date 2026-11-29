@@ -522,10 +522,20 @@ class Widget:
         hours = float(self.cfg.get("update_check_hours", 1))
         self.root.after(int(hours * 3600 * 1000), self._auto_update)
 
+    def _offer_download(self, version, error=None):
+        if not getattr(self, '_offered', None):
+            self.menu.insert_command(0, label=f'Download v{version}', command=lambda: webbrowser.open(RELEASES))
+        elif self._offered != version:
+            self.menu.entryconfigure(0, label=f'Download v{version}')
+        self._offered = version
+        text = f'Update failed: {error}' if error else f'v{version} available'
+        self._note(f'{text} · right-click to download', 20000)
+
     def _update(self, manual, known=None):
         if getattr(self, '_updating', False):
             return
-        if updater.is_frozen():
+        frozen = updater.is_frozen()
+        if frozen and not updater.can_self_update():
             self._updating = True
             if manual:
                 self._note('Checking…', 0)
@@ -541,17 +551,17 @@ class Widget:
                 if not new and manual:
                     self.root.after(0, lambda: self._note(f'Up to date (v{updater.local_version()})'))
                 if new and not getattr(self, "_offered", None):
-                    self._offered = new
-                    self.root.after(0, lambda: (
-                        self.menu.insert_command(0, label=f"Download v{new}", command=lambda: webbrowser.open(RELEASES)),
-                        self._note(f"v{new} available · right-click to download", 20000)))
+                    self.root.after(0, lambda: self._offer_download(new))
             threading.Thread(target=check, daemon=True).start()
+            return
+        if frozen and not manual and not self.cfg.get('auto_update', True):
             return
         if manual:
             self._note("Checking…", 0)
         self._updating = True
 
         def work():
+            new = None
             try:
                 t0 = time.time()
                 new = known or updater.check()
@@ -560,14 +570,21 @@ class Widget:
                     if manual:
                         self.root.after(0, lambda: self._note(f"Up to date (v{updater.local_version()})"))
                     return
-                self.root.after(0, lambda: self._note(f"Updating to v{new}…", 0))
                 t0 = time.time()
-                updater.install(new)
+                if frozen:
+                    self.root.after(0, lambda: self._note(f'Downloading v{new}…', 0))
+                    updater.mac_apply(new, on_install=lambda: self.root.after(0, lambda: self._note('Installing…', 0)))
+                else:
+                    self.root.after(0, lambda: self._note(f"Updating to v{new}…", 0))
+                    updater.install(new)
                 updater.log(f"install v{new} {time.time() - t0:.1f}s")
                 self.root.after(0, self._restart)
             except Exception as e:  # network down, GitHub busy, files locked…
-                if manual:
-                    msg = str(e) or e.__class__.__name__
+                msg = str(e) or e.__class__.__name__
+                updater.log(f'update failed: {msg}')
+                if frozen and new:
+                    self.root.after(0, lambda: self._offer_download(new, msg))
+                elif manual:
                     self.root.after(0, lambda: self._note(f"Update failed: {msg[:40]}", 10000))
             finally:
                 self._updating = False

@@ -6,12 +6,18 @@ When it is newer, the repository zip is downloaded, checked, and copied over thi
 restarts itself. A folder cloned with git is updated with `git pull --ff-only` instead, so
 git keeps tracking it; without git installed the update is refused.
 """
+import hashlib
 import io
+import json
 import os
+import platform
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -63,9 +69,158 @@ def _root():
 
 
 def is_frozen():
-    """A packaged app with no source next to it (the macOS DMG) can't overwrite itself;
-    it offers the new download instead."""
+    """A standalone packaged app, rather than an updatable source checkout."""
     return _root() is None
+
+
+_MAC_ID = 'io.github.hihikkul.tokentracker'
+_MAX_DMG = 300 * 1024 * 1024
+_PUBLISHING = 'GitHub is still publishing this version, try again in a few minutes'
+
+
+def mac_bundle():
+    if sys.platform == 'darwin' and getattr(sys, 'frozen', False):
+        return next((p for p in Path(sys.executable).parents if p.name.endswith('.app')), None)
+    return None
+
+
+def can_self_update():
+    app = mac_bundle()
+    return (app is not None and app.is_dir() and not app.is_symlink()
+            and os.access(app.parent, os.W_OK) and os.access(app, os.W_OK))
+
+
+def mac_asset(version):
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', version):
+        raise ValueError('Invalid release version')
+    arch = 'arm64' if platform.machine() == 'arm64' else 'x86_64'
+    name = f'TokenTracker-{version}-mac-{arch}.dmg'
+    req = urllib.request.Request(f'https://api.github.com/repos/{REPO}/releases/tags/v{version}',
+                                 headers={**UA, 'Accept': 'application/vnd.github+json'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            release = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            exc.close()
+            raise RuntimeError(_PUBLISHING) from exc
+        raise
+    for asset in release.get('assets', []):
+        if asset['name'] == name:
+            # The download is trusted only through GitHub's own SHA-256 record of this asset.
+            digest = asset.get('digest')
+            if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9A-Fa-f]{64}', digest):
+                raise RuntimeError('Release asset has no SHA-256 digest')
+            return asset['browser_download_url'], asset['size'], digest[7:].lower()
+    raise RuntimeError(_PUBLISHING)
+
+
+def mac_apply(expected, on_install=None):
+    target = mac_bundle()
+    if target is None or not can_self_update():
+        raise RuntimeError('App is not writable')
+    log(f'looking up macOS release v{expected}')
+    url, size, digest = mac_asset(expected)
+    if type(size) is not int or not 0 < size <= _MAX_DMG:
+        raise RuntimeError('Invalid DMG size (maximum 300 MB)')
+    with tempfile.TemporaryDirectory(dir=paths.data_dir()) as tmp:
+        dmg = Path(tmp) / 'update.dmg'
+        sha = hashlib.sha256()
+        received = 0
+        log(f'downloading {size} bytes')
+        req = urllib.request.Request(url, headers=UA)
+        with urllib.request.urlopen(req, timeout=60) as src, dmg.open('xb') as out:
+            while chunk := src.read(1024 * 1024):
+                received += len(chunk)
+                if received > size:
+                    raise RuntimeError('DMG size mismatch')
+                out.write(chunk)
+                sha.update(chunk)
+        if received != size:
+            raise RuntimeError('DMG size mismatch')
+        if sha.hexdigest() != digest:
+            raise RuntimeError('DMG SHA-256 mismatch')
+        # The DMGs are not Apple-signed, so a Gatekeeper assessment would always refuse them.
+        # Instead the image must match GitHub's SHA-256 for this release asset (fetched over
+        # verified HTTPS), and install_dmg checks the bundle id and version before swapping.
+        if on_install:
+            on_install()
+        install_dmg(dmg, target, expected)
+
+
+def _check_bundle(app):
+    if app.is_symlink() or not app.is_dir() or not app.name.endswith('.app'):
+        raise RuntimeError('Expected an application bundle (.app)')
+    with (app / 'Contents' / 'Info.plist').open('rb') as f:
+        if plistlib.load(f).get('CFBundleIdentifier') != _MAC_ID:
+            raise RuntimeError('Unexpected bundle identifier')
+
+
+def install_dmg(dmg, target_app, expected):
+    """Replace only our installed bundle from an already trusted disk image."""
+    target = Path(target_app)
+    _check_bundle(target)
+    new = target.with_name(f'.{target.name}.new')
+    old = target.with_name(f'.{target.name}.old')
+    if os.path.lexists(old):
+        raise RuntimeError(f'Backup already exists: {old.name}')
+    # Do not recursively clean a mount point: detach can fail or time out.
+    tmp = Path(tempfile.mkdtemp())
+    mnt = tmp / 'mnt'
+    try:
+        log('attaching read-only DMG')
+        subprocess.run(['/usr/bin/hdiutil', 'attach', '-nobrowse', '-readonly', '-noautoopen',
+                        '-mountpoint', str(mnt), str(dmg)], check=True, timeout=120)
+        src = mnt / 'Token Tracker.app'
+        log('checking bundle identity and version')
+        _check_bundle(src)
+        for folder in ('Resources', 'Frameworks', 'MacOS'):
+            version = src / 'Contents' / folder / 'VERSION'
+            if version.is_file():
+                value = version.read_text(encoding='utf-8').strip()
+                if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', value) or _tuple(value) < _tuple(expected):
+                    raise RuntimeError('Wrong bundle VERSION: ' + value)
+                break
+        else:
+            raise RuntimeError('Missing bundle VERSION')
+
+        new.mkdir(mode=0o700)  # reserve the sibling; never reuse a partial or a symlink
+        try:
+            log('copying app with ditto')
+            subprocess.run(['/usr/bin/ditto', str(src), str(new)], check=True, timeout=120)
+            log('swapping installed app')
+            target.rename(old)
+            try:
+                new.rename(target)
+            except BaseException:
+                log('restoring previous app')
+                old.rename(target)
+                raise
+        except BaseException:
+            shutil.rmtree(new, ignore_errors=True)
+            raise
+        log('removing previous app')
+        shutil.rmtree(old, ignore_errors=True)
+    finally:
+        log('detaching DMG')
+        try:
+            subprocess.run(['/usr/bin/hdiutil', 'detach', str(mnt), '-force'], check=True, timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f'could not detach DMG: {exc}')
+        try:
+            if mnt.exists():
+                mnt.rmdir()
+            tmp.rmdir()
+        except OSError as exc:
+            log(f'could not remove mount point: {exc}')
+
+
+def mac_relaunch(app, port=None):
+    command = ['/bin/sh', '-c', 'sleep 1; exec /usr/bin/open -n "$0" "$@"', str(app)]
+    if port is not None:
+        command.extend(['--args', '--wait-port', '--port', str(port)])
+    subprocess.Popen(command, start_new_session=True, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def is_git_checkout():
@@ -220,6 +375,9 @@ def _python():
 
 def restart(port):
     """Start a fresh copy that waits for this one to close, then let the caller exit."""
+    bundle = mac_bundle()
+    if bundle is not None:
+        return mac_relaunch(bundle, port)
     exe = _python()  # from an exe, continue with Python: the exe still holds the old code
     flags = 0
     if os.name == "nt":
