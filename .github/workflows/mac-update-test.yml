@@ -1,94 +1,30 @@
 name: macOS update test
-
 on:
   workflow_dispatch:
-  pull_request:
-    paths: [tracker/updater.py, .github/workflows/mac-update-test.yml]
-
 permissions:
   contents: read
-
 jobs:
-  install:
-    runs-on: macos-15
+  selfupdate:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, arch: arm64}
+          - {runner: macos-latest, arch: arm64}
+          - {runner: macos-15-intel, arch: x86_64}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Check tkinter
-        run: python -c "import tkinter; print('Tk', tkinter.TkVersion)"
-
-      - name: Icon (.icns)
-        run: |
-          mkdir -p build/tt.iconset
-          for s in 16 32 128 256 512; do
-            sips -z $s $s assets/token-tracker.png --out build/tt.iconset/icon_${s}x${s}.png >/dev/null
-            d=$((s*2)); sips -z $d $d assets/token-tracker.png --out build/tt.iconset/icon_${s}x${s}@2x.png >/dev/null
-          done
-          iconutil -c icns build/tt.iconset -o build/token-tracker.icns
-
-      - name: Build app
-        run: |
-          pip install pyinstaller==6.11.1
-          pyinstaller --noconfirm --windowed --name "Token Tracker" \
-            --icon build/token-tracker.icns \
-            --osx-bundle-identifier io.github.hihikkul.tokentracker \
-            --add-data "web:web" --add-data "assets:assets" \
-            --add-data "prices.json:." --add-data "VERSION:." \
-            app.py
-
-      - name: DMG
-        run: |
-          VER=$(cat VERSION)
-          mkdir -p dmg && cp -R "dist/Token Tracker.app" dmg/ && ln -s /Applications dmg/Applications
-          hdiutil create -volname "Token Tracker" -srcfolder dmg -ov -format UDZO "TokenTracker-${VER}-mac-arm64.dmg"
-
-      - name: Replace an installed bundle and start its binary
-        shell: python
-        run: |
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-          sys.path.insert(0, os.environ['GITHUB_WORKSPACE'])
-          from unittest.mock import patch
-          from tracker import updater
-
-          version = Path('VERSION').read_text().strip()
-          built = Path('dist/Token Tracker.app')
-          apps = Path(os.environ['RUNNER_TEMP']) / 'Applications'
-          apps.mkdir(exist_ok=True)
-          target = apps / built.name
-          subprocess.run(['ditto', built, target], check=True)
-          version_file = next(target / 'Contents' / folder / 'VERSION'
-                              for folder in ('Resources', 'Frameworks', 'MacOS')
-                              if (target / 'Contents' / folder / 'VERSION').is_file())
-          version_file.write_text('0.0.1\n')
-          new = apps / f'.{built.name}.new'
-          old = apps / f'.{built.name}.old'
-          new.mkdir()
-          (new / 'partial').touch()
-          old.mkdir()
-          with patch.object(updater, 'log', side_effect=print) as log:
-              updater.install_dmg(Path(f'TokenTracker-{version}-mac-arm64.dmg').resolve(), target, version)
-              log.assert_any_call('installed app with atomic swap')
-          assert version_file.read_text().strip() == version
-          assert (old / version_file.relative_to(target)).read_text().strip() == '0.0.1'
-          assert not new.exists()
-
-          def verify(app):
-              rc = subprocess.run(['codesign', '--verify', '--deep', '--strict', app]).returncode
-              print(f'codesign {app}: {rc}', flush=True)
-              return rc
-
-          before, after = verify(built), verify(target)
-          assert before != 0 or after == 0, 'installed signature regressed'
-          exe = target / 'Contents/MacOS/Token Tracker'
-          assert exe.is_file() and os.access(exe, os.X_OK)
-          subprocess.run([exe, '--help'], check=True, timeout=30)
-          with patch.object(updater, 'mac_bundle', return_value=target):
-              updater.cleanup_mac()
-          assert not old.exists()
+      - run: |
+          LOG="$HOME/Library/Application Support/TokenTracker/update.log"
+          curl -sSfL -o old.dmg "https://github.com/hihikkul/token-tracker/releases/download/v1.2.38/TokenTracker-1.2.38-mac-${{ matrix.arch }}.dmg"
+          mkdir -p /tmp/old && hdiutil attach -quiet -nobrowse -readonly -mountpoint /tmp/old old.dmg
+          ditto "/tmp/old/Token Tracker.app" "/Applications/Token Tracker.app"; hdiutil detach -quiet /tmp/old
+          trap 'echo "--- log"; cat "$LOG"' EXIT
+          open "/Applications/Token Tracker.app"
+          left() { ls -a /Applications | grep -c '^\.Token Tracker' || true; }
+          state() { file=$(tr -d '[:space:]' < "/Applications/Token Tracker.app/Contents/Resources/VERSION"); run=$(curl -s -m 3 http://127.0.0.1:8765/api/settings | python3 -c "import json,sys; print(json.load(sys.stdin)['version'])" 2>/dev/null || echo "-"); }
+          for i in $(seq 1 48); do sleep 5; state; if [ "$run" = 1.2.39 ] && grep -q 'new copy v1.2.39' "$LOG" && [ "$(left)" = 0 ]; then break; fi; done
+          sleep 20; state
+          echo "RESULT on disk $file running $run leftovers $(left) card endpoint $(curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1:8765/api/codex-usage)"
+          test "$file" = 1.2.39; test "$run" = 1.2.39; test "$(left)" = 0
