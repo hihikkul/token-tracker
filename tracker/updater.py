@@ -6,6 +6,8 @@ When it is newer, the repository zip is downloaded, checked, and copied over thi
 restarts itself. A folder cloned with git is updated with `git pull --ff-only` instead, so
 git keeps tracking it; without git installed the update is refused.
 """
+import ctypes
+import errno
 import hashlib
 import io
 import json
@@ -14,6 +16,7 @@ import platform
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -156,14 +159,42 @@ def _check_bundle(app):
             raise RuntimeError('Unexpected bundle identifier')
 
 
+def _clear_mac_leftover(target, suffix):
+    path = target.with_name(f'.{target.name}.{suffix}')
+    if path.is_symlink():
+        path.unlink()
+    elif path.exists():
+        contents = path / 'Contents'
+        plist = contents / 'Info.plist'
+        if not path.is_dir() or contents.is_symlink():
+            raise RuntimeError(f'Unexpected update leftover: {path.name}')
+        try:
+            mode = plist.lstat().st_mode
+        except FileNotFoundError:
+            if suffix != 'new' and any(path.iterdir()):
+                raise RuntimeError(f'Unrecognized backup: {path.name}')
+        else:
+            if not stat.S_ISREG(mode):
+                raise RuntimeError(f'Expected Info.plist file: {path.name}')
+            with plist.open('rb') as f:
+                if plistlib.load(f).get('CFBundleIdentifier') != _MAC_ID:
+                    raise RuntimeError(f'Unexpected bundle identifier: {path.name}')
+        shutil.rmtree(path)
+    return path
+
+
+def cleanup_mac():
+    target = mac_bundle()
+    if target is not None:
+        _clear_mac_leftover(target, 'old')
+
+
 def install_dmg(dmg, target_app, expected):
     """Replace only our installed bundle from an already trusted disk image."""
     target = Path(target_app)
     _check_bundle(target)
-    new = target.with_name(f'.{target.name}.new')
-    old = target.with_name(f'.{target.name}.old')
-    if os.path.lexists(old):
-        raise RuntimeError(f'Backup already exists: {old.name}')
+    new = _clear_mac_leftover(target, 'new')
+    old = _clear_mac_leftover(target, 'old')
     # Do not recursively clean a mount point: detach can fail or time out.
     tmp = Path(tempfile.mkdtemp())
     mnt = tmp / 'mnt'
@@ -188,19 +219,31 @@ def install_dmg(dmg, target_app, expected):
         try:
             log('copying app with ditto')
             subprocess.run(['/usr/bin/ditto', str(src), str(new)], check=True, timeout=120)
-            log('swapping installed app')
-            target.rename(old)
-            try:
-                new.rename(target)
-            except BaseException:
-                log('restoring previous app')
-                old.rename(target)
-                raise
+            swap = (getattr(ctypes.CDLL(None, use_errno=True), 'renamex_np', None)
+                    if sys.platform == 'darwin' else None)
+            if swap is not None:
+                swap.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+                if swap(os.fsencode(new), os.fsencode(target), 0x2) == 0:  # RENAME_SWAP
+                    log('installed app with atomic swap')
+                else:
+                    err = ctypes.get_errno()
+                    if err not in (errno.ENOTSUP, errno.EINVAL, errno.ENOSYS):
+                        raise OSError(err, os.strerror(err))
+                    swap = None
+            if swap is None:
+                log('installing app with two renames')
+                target.rename(old)
+                try:
+                    new.rename(target)
+                except BaseException:
+                    log('restoring previous app')
+                    old.rename(target)
+                    raise
         except BaseException:
             shutil.rmtree(new, ignore_errors=True)
             raise
-        log('removing previous app')
-        shutil.rmtree(old, ignore_errors=True)
+        if swap is not None:
+            new.rename(old)
     finally:
         log('detaching DMG')
         try:

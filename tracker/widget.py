@@ -17,6 +17,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 from . import icon, paths, sources, updater
@@ -147,10 +148,6 @@ def wlabel(label):
     """'5시간' -> '5h', '주간' -> 'Weekly', '주간 Opus' -> 'Weekly Opus', '주간 앱' -> 'Weekly Apps'."""
     return (label.replace("5시간", "5h").replace("주간", "Weekly").replace("앱", "Apps")
             .replace("한도", "Limit").replace("시간", "h").replace("일", "d"))
-
-
-def is_5h(w):
-    return w.get("label") == "5시간" or w.get("key") == "five_hour" or w.get("window_minutes") == 300
 
 
 def sev(used):
@@ -367,7 +364,9 @@ class Widget:
         self._rings = {}
         self._last_draw = 0
         self._last_min = None
-        self._icon_key = None
+        self._icon_key = object()
+        self._icon_pool = ThreadPoolExecutor(max_workers=1)
+        self._icon_job = None
         self._icons = []
         self.tip = None
         self._tip_job = None
@@ -497,8 +496,10 @@ class Widget:
             self.root.after(10, lambda: (Win.show_in_taskbar(self.root), Win.round_corners(self.root, C["edge"])))
 
     def _restore_icon(self):
-        self._icon_key = object()
-        self._taskbar_status(self.engine.snapshot.get('limits') or {})
+        if self._icons:
+            self.root.iconphoto(True, *self._icons)
+            if Win.ok:
+                Win.set_icon(self.root, paths.data_dir() / 'taskbar.ico')
 
     def toggle_topmost(self):
         v = bool(self._top.get())
@@ -602,6 +603,7 @@ class Widget:
 
     def quit(self):
         self.engine.stop()
+        self._icon_pool.shutdown(wait=False)
         self.root.destroy()
 
     # ------------------------------------------------------------------ data
@@ -614,8 +616,8 @@ class Widget:
             return [(lim.get("plan"), lim["windows"], lim.get("fetched_at"))]
         return []
 
-    def _five_hour(self, lim):
-        """The 5-hour window of the most recently used account (else its first window)."""
+    def _most_used_window(self, lim):
+        """The most-used quota window of the most recently used account."""
         accts = self._accounts(lim)
         if not accts:
             return None
@@ -739,7 +741,7 @@ class Widget:
                     self._bind_drag(p)
                 parts[2].bind("<Button-1>", lambda e: self.sign_in_claude())
                 continue
-            w = self._five_hour(limits.get(src) or {})
+            w = self._most_used_window(limits.get(src) or {})
             used = float(w["used_percent"]) if w else None
             if used is None:
                 ring = self._ring(0, C["track"])
@@ -912,7 +914,7 @@ class Widget:
                 continue
             if not connected(lim):
                 continue
-            w = self._five_hour(lim)
+            w = self._most_used_window(lim)
             if not w:
                 continue
             used = float(w["used_percent"])
@@ -926,22 +928,27 @@ class Widget:
         if key == self._icon_key:
             return
         self._icon_key = key
-        try:
-            if key is None:
-                imgs = [tk.PhotoImage(data=base64.b64encode(icon.app_png(s))) for s in (32, 64)]
-            else:
-                left, src = key
-                col = rgb(ring_color(src, 100 - left))
-                text = str(left) if left < 100 else None
-                imgs = [tk.PhotoImage(data=base64.b64encode(icon.gauge_png(s, left / 100, col, text))) for s in (32, 64)]
-            self._icons = imgs  # keep references, Tk does not
-            self.root.iconphoto(True, *imgs)
-            if Win.ok:
-                target = paths.data_dir() / 'taskbar.ico'
-                icon.write_gauge_ico(target, key)
-                Win.set_icon(self.root, target)
-        except tk.TclError:
-            pass
+        if self._icon_job is None:
+            self._draw_taskbar_icon(key)
+
+    def _draw_taskbar_icon(self, key):
+        self._icon_job = self._icon_pool.submit(icon.taskbar_images, key, Win.ok)
+
+        def apply():
+            if not self._icon_job.done():
+                self.root.after(30, apply)
+                return
+            job, self._icon_job = self._icon_job, None
+            pngs, ico = job.result()
+            if key != self._icon_key:
+                self._draw_taskbar_icon(self._icon_key)
+                return
+            self._icons = [tk.PhotoImage(data=base64.b64encode(png)) for png in pngs]
+            if ico is not None:
+                (paths.data_dir() / 'taskbar.ico').write_bytes(ico)
+            self._restore_icon()
+
+        self.root.after(30, apply)
 
     def run(self):
         self.root.mainloop()

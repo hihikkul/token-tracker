@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import io
 import json
@@ -183,6 +184,9 @@ class InstallTests(unittest.TestCase):
                 shutil.rmtree(self.src)
                 bundle(self.src, VERSION, folder=folder)
                 self.install()
+                self.assertTrue(self.old.is_dir())
+                with patch.object(updater, 'mac_bundle', return_value=self.target):
+                    updater.cleanup_mac()
                 self.check_clean(VERSION, folder)
                 self.assertEqual(self.commands[-3:], ['attach', 'ditto', 'detach'])
 
@@ -221,7 +225,8 @@ class InstallTests(unittest.TestCase):
                 self.assertTrue(self.old.exists())
                 raise PermissionError('cannot replace')
             return rename(path, dest)
-        with patch.object(Path, 'rename', fail_new), self.assertRaisesRegex(PermissionError, 'replace'):
+        with patch.object(updater.sys, 'platform', 'darwin'), patch.object(updater.ctypes, 'CDLL', return_value=object()), \
+                patch.object(Path, 'rename', fail_new), self.assertRaisesRegex(PermissionError, 'replace'):
             self.install()
         self.check_clean('0.0.1')
 
@@ -234,14 +239,75 @@ class InstallTests(unittest.TestCase):
             self.install()
         self.check_clean('0.0.1')
 
-    def test_does_not_remove_preexisting_staging_or_backup(self):
+    def test_recovers_interrupted_copy_and_retains_backup_until_start(self):
+        self.new.mkdir()
+        (self.new / 'partial').touch()
+        bundle(self.old, '0.0.0')
+        self.install()
+        version = Path('Contents/Resources/VERSION')
+        self.assertEqual((self.old / version).read_text(), '0.0.1')
+        self.assertFalse((self.target / 'partial').exists())
+        with patch.object(updater, 'mac_bundle', return_value=None):
+            updater.cleanup_mac()
+        self.assertTrue(self.old.is_dir())
+        with patch.object(updater, 'mac_bundle', return_value=self.target):
+            updater.cleanup_mac()
+        self.check_clean(VERSION)
+
+    def test_refuses_unrecognized_backup_or_foreign_bundle(self):
         for path in (self.old, self.new):
-            path.mkdir()
-            (path / 'keep').touch()
-            with self.assertRaises((RuntimeError, FileExistsError)):
+            bundle(path, VERSION, 'unrelated.id')
+            with self.assertRaises(RuntimeError):
                 self.install()
-            self.assertTrue((path / 'keep').exists())
+            self.assertTrue((path / 'Contents/Info.plist').exists())
             shutil.rmtree(path)
+        self.old.mkdir()
+        (self.old / 'keep').touch()
+        with self.assertRaises(RuntimeError):
+            self.install()
+        self.assertTrue((self.old / 'keep').exists())
+
+    def test_leftover_symlinks_are_unlinked_not_followed(self):
+        try:
+            self.old.symlink_to(self.src, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f'directory symlinks unavailable: {exc}')
+        self.new.symlink_to(self.src, target_is_directory=True)
+        self.install()
+        self.assertTrue((self.src / 'Contents/Info.plist').is_file())
+        self.assertFalse(self.old.is_symlink())
+
+    def test_atomic_exchange_leaves_previous_bundle_in_backup(self):
+        def exchange(src, dst, flags):
+            self.assertEqual((src, dst, flags), (os.fsencode(self.new), os.fsencode(self.target), 2))
+            temp = self.target.with_name('exchange')
+            self.target.rename(temp)
+            self.new.rename(self.target)
+            temp.rename(self.new)
+            return 0
+        libc = Mock()
+        libc.renamex_np.side_effect = exchange
+        with patch.object(updater.sys, 'platform', 'darwin'), patch.object(updater.ctypes, 'CDLL', return_value=libc):
+            self.install()
+        libc.renamex_np.assert_called_once()
+        self.assertEqual((self.old / 'Contents/Resources/VERSION').read_text(), '0.0.1')
+        self.assertEqual((self.target / 'Contents/Resources/VERSION').read_text(), VERSION)
+        self.assertFalse(self.new.exists())
+
+    def test_swap_errors_fall_back_only_when_unsupported(self):
+        for err in (errno.EACCES, errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):
+            libc = Mock()
+            libc.renamex_np.return_value = -1
+            with self.subTest(err=err), patch.object(updater.sys, 'platform', 'darwin'), \
+                    patch.object(updater.ctypes, 'CDLL', return_value=libc), patch.object(updater.ctypes, 'get_errno', return_value=err):
+                if err == errno.EACCES:
+                    with self.assertRaises(PermissionError):
+                        self.install()
+                    self.check_clean('0.0.1')
+                else:
+                    self.install()
+                    self.assertTrue(self.old.is_dir())
+                libc.renamex_np.assert_called_once_with(os.fsencode(self.new), os.fsencode(self.target), 0x2)
 
 
 class UiTests(unittest.TestCase):

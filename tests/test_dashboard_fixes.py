@@ -215,6 +215,8 @@ run(`DATA.daily=[{model:'deepseek',date:FIRST,input:1e6,output:1e6,cache_read:1e
 {model:'unpriced',date:FIRST,peak:1,input:1e6,cache_read:1e6}]; mix();`);
 assert.equal(get('x-save').textContent,'$0.90');
 assert.deepEqual(get('x-rows').children.slice(1).map(row=>row.lastChild.textContent),['$1.00','$0.10','$1.20','$2.00']);
+run(`delete DATA.prices.deepseek.cache_read; mix()`);
+assert.equal(get('x-save').textContent,'$1.00');
 ''')
 
     def test_ranking_badge_reads_are_sequential(self):

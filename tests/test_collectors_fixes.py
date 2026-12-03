@@ -241,6 +241,73 @@ class CollectorFixes(unittest.TestCase):
                     collectors.scan_gemini(db, {})
                 self.assertEqual(db.query('SELECT session,input FROM records'), [{'session':session,'input':10}])
 
+    def test_positional_upgrade_replaces_row_in_same_transaction_or_keeps_missing_file(self):
+        path = self.write_lines(self.gemini / 'a.json', [{'sessionId': 's', 'messages': [
+            self.gemini_turn(10, id='m'), self.gemini_turn(10)]}])
+        row = dict(source='gemini', session='s', ts=100, model='gemini-3-pro', input=10)
+        self.db.upsert_records([dict(row, uid=uid) for uid in ('g:a.json:m', 'g:a.json:1', 'g:lost.json:1')])
+        self.db.set_file(path, path.stat().st_mtime, path.stat().st_size, path.stat().st_size)
+        with patch.object(collectors, '_gemini_files', return_value=[path]):
+            self.db.conn.execute("CREATE TRIGGER fail_insert BEFORE INSERT ON records WHEN new.uid GLOB 'g:*:anon:*' "
+                                 "BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'interrupted'):
+                collectors.scan_gemini(self.db, {})
+            self.assertEqual(self.total(), 30)
+            self.assertTrue(self.db.query("SELECT 1 FROM records WHERE uid='g:a.json:1'"))
+            self.db.conn.execute('DROP TRIGGER fail_insert')
+            for _ in range(2):
+                collectors.scan_gemini(self.db, {})
+                rows = self.db.query('SELECT uid FROM records ORDER BY uid')
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(rows[0]['uid'].startswith('g:a.json:anon:'))
+                self.assertEqual(rows[1:], [{'uid': 'g:lost.json:1'}, {'uid': 'gm:["s","m"]'}])
+                self.assertEqual(self.total(), 30)
+
+    def test_missing_positional_transcript_can_be_restored_after_upgrade(self):
+        path = self.write_lines(self.gemini / 'back.json', [{'sessionId': 's', 'messages': [self.gemini_turn(10)]}])
+        self.db.upsert_records([dict(uid='g:back.json:0', source='gemini', session='s', ts=100, input=10)])
+        self.db.set_file(path, path.stat().st_mtime, path.stat().st_size, path.stat().st_size)
+        hidden = path.rename(self.root / path.name)
+        collectors.scan_gemini(self.db, {})
+        self.assertEqual(self.db.query('SELECT uid FROM records'), [{'uid': 'g:back.json:0'}])
+        hidden.rename(path)
+        with patch.object(collectors, '_gemini_files', return_value=[path]):
+            collectors.scan_gemini(self.db, {})
+        self.assertEqual(self.total(), 10)
+        self.assertTrue(self.db.query("SELECT uid FROM records WHERE uid GLOB 'g:back.json:anon:*'"))
+
+    def test_repair_three_rows_preserves_real_numeric_id_even_with_identical_usage(self):
+        path = self.write_lines(self.gemini / 'a.json', [{'sessionId': 's', 'messages': [
+            self.gemini_turn(10, id='0'), self.gemini_turn(10)]}])
+        with patch.object(collectors, '_gemini_files', return_value=[path]):
+            collectors.scan_gemini(self.db, {})
+            self.db.upsert_records([dict(uid='gm:["s","1"]', source='gemini', session='s', ts=100,
+                                         model='gemini-3-pro', input=10)])
+            self.db.set_kv('gemini_message_uids', 1)
+            self.assertEqual(self.total(), 30)
+            for _ in range(2):
+                collectors.scan_gemini(self.db, {})
+                self.assertEqual(self.total(), 20)
+                uids = self.db.query('SELECT uid FROM records ORDER BY uid')
+                self.assertEqual(len(uids), 2)
+                self.assertTrue(uids[0]['uid'].startswith('g:a.json:anon:'))
+                self.assertEqual(uids[1]['uid'], 'gm:["s","0"]')
+
+    def test_repair_pairs_once_and_leaves_rows_without_exact_twins(self):
+        row = dict(source='gemini', session='s', ts=100, model='gemini-3-pro', output=10)
+        self.db.upsert_records([dict(row, uid='g:a.json:anon:digest:0'),
+                                dict(row, uid='gm:["s","1"]'), dict(row, uid='gm:["s","2"]'),
+                                dict(row, uid='gm:["s","3"]', reasoning=1),
+                                dict(row, uid='gm:["t","1"]', session='t')])
+        self.db.set_kv('gemini_message_uids', 1)
+        for _ in range(2):
+            collectors.scan_gemini(self.db, {})
+            rows = self.db.query('SELECT uid FROM records')
+            self.assertEqual(len(rows), 4)
+            self.assertIn({'uid': 'gm:["s","3"]'}, rows)
+            self.assertIn({'uid': 'gm:["t","1"]'}, rows)
+            self.assertEqual(self.total(), 40)
+
     def test_same_named_gemini_files_without_session_id_remain_separate(self):
         dirs = [self.gemini / name for name in ('a', 'b')]
         files = []

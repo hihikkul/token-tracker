@@ -54,7 +54,8 @@ jobs:
           import sys
           from pathlib import Path
           sys.path.insert(0, os.environ['GITHUB_WORKSPACE'])
-          from tracker.updater import install_dmg
+          from unittest.mock import patch
+          from tracker import updater
 
           version = Path('VERSION').read_text().strip()
           built = Path('dist/Token Tracker.app')
@@ -66,9 +67,17 @@ jobs:
                               for folder in ('Resources', 'Frameworks', 'MacOS')
                               if (target / 'Contents' / folder / 'VERSION').is_file())
           version_file.write_text('0.0.1\n')
-          install_dmg(Path(f'TokenTracker-{version}-mac-arm64.dmg').resolve(), target, version)
+          new = apps / f'.{built.name}.new'
+          old = apps / f'.{built.name}.old'
+          new.mkdir()
+          (new / 'partial').touch()
+          old.mkdir()
+          with patch.object(updater, 'log', side_effect=print) as log:
+              updater.install_dmg(Path(f'TokenTracker-{version}-mac-arm64.dmg').resolve(), target, version)
+              log.assert_any_call('installed app with atomic swap')
           assert version_file.read_text().strip() == version
-          assert not any(os.path.lexists(apps / f'.{built.name}.{ext}') for ext in ('old', 'new'))
+          assert (old / version_file.relative_to(target)).read_text().strip() == '0.0.1'
+          assert not new.exists()
 
           def verify(app):
               rc = subprocess.run(['codesign', '--verify', '--deep', '--strict', app]).returncode
@@ -80,3 +89,6 @@ jobs:
           exe = target / 'Contents/MacOS/Token Tracker'
           assert exe.is_file() and os.access(exe, os.X_OK)
           subprocess.run([exe, '--help'], check=True, timeout=30)
+          with patch.object(updater, 'mac_bundle', return_value=target):
+              updater.cleanup_mac()
+          assert not old.exists()

@@ -14,6 +14,7 @@ import os
 import re
 import time
 from bisect import bisect
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -763,34 +764,65 @@ def _gemini_uid(session, mid):
     return 'gm:' + json.dumps([session, mid], ensure_ascii=False, separators=(',', ':'))
 
 
+def _store_gemini_rows(db, rows, retired):
+    from .db import _lock
+    with _lock, db.conn:
+        db.conn.executemany('DELETE FROM records WHERE uid=?', retired)
+        return db.upsert_records(rows)
+
+
+def _repair_gemini_positions(db, real_ids):
+    twins = Counter()
+    candidates = []
+    for row in db.query("SELECT uid, session, ts, model, input, output, cache_write, cache_read, reasoning "
+                        "FROM records WHERE uid GLOB 'g:*:anon:*' OR uid GLOB 'gm:*' ORDER BY uid"):
+        uid = row.pop('uid')
+        signature = tuple(row.values())
+        if re.fullmatch(r'g:.+\.jsonl?:anon:[^:]+:\d+', uid, re.S):
+            twins[signature] += 1
+        elif uid not in real_ids:
+            mid = re.search(r',"(\d+)"\]$', uid)
+            if mid and uid == _gemini_uid(row['session'], mid[1]):
+                candidates.append((uid, signature))
+    retired = []
+    for uid, signature in candidates:
+        if twins[signature]:
+            retired.append((uid,))
+            twins[signature] -= 1
+    from .db import _lock
+    with _lock, db.conn:
+        db.conn.executemany('DELETE FROM records WHERE uid=?', retired)
+        db.set_kv('gemini_message_uids', 2)
+        if retired:
+            db.record_generation += 1
+
+
 def _migrate_gemini_uids(db):
-    if db.get_kv('gemini_message_uids') == 1:
-        return False
     # Old UIDs contain the complete relative (or absolute) path, then the message id.
     # A session equal to the filename may be the old parser's fallback, not an ID.
     # Leave those rows path-keyed until a transcript supplies an explicit sessionId.
     rows, old = [], []
     for row in db.query("SELECT * FROM records WHERE uid GLOB 'g:*' ORDER BY ts"):
         match = re.fullmatch(r'g:(.+?\.jsonl?):(.*)', row['uid'], re.S)
-        if not match or not row['session'] or match[2].startswith('anon:'):
+        if not match or not row['session'] or match[2].isdigit() or match[2].startswith('anon:'):
             continue
         if Path(match[1].replace('\\', '/')).stem == row['session']:
             continue
         old.append((row['uid'],))
         row['uid'] = _gemini_uid(row['session'], match[2])
         rows.append(row)
-    db.upsert_records(rows)
-    from .db import _lock
-    with _lock, db.conn:
-        db.conn.executemany('DELETE FROM records WHERE uid=?', old)
-    return True
+    _store_gemini_rows(db, rows, old)
 
 
 def scan_gemini(db, report):
     n_files = n_rows = skipped = skipped_large = 0
     root = paths.gemini_root()
-    migrate = _migrate_gemini_uids(db)
+    version = db.get_kv('gemini_message_uids', 0)
+    migrate = version < 2
+    if version == 0:
+        _migrate_gemini_uids(db)
     legacy = {}
+    real_ids = set()
     for path in _gemini_files():
         n_files += 1
         try:
@@ -802,18 +834,22 @@ def scan_gemini(db, report):
                     continue
                 objs = (obj for _, obj in res['lines'])
                 state = dict(res['state'])
+                replay_positions = not state
             else:
                 if st.st_size > 80 * 1024 * 1024:
                     skipped_large += 1
                     continue
                 rec = db.get_file(path)
-                if not migrate and rec and rec['mtime'] == st.st_mtime and rec['size'] == st.st_size:
+                replay_positions = migrate or not (rec and rec['state'].get('message_uids'))
+                if not replay_positions and rec['mtime'] == st.st_mtime and rec['size'] == st.st_size:
                     continue
                 objs = [json.loads(path.read_text(encoding='utf-8', errors='replace'))]
                 state = {}
             rel = str(path.relative_to(root)) if root in path.parents else str(path)
             kind = "antigravity" if "antigravity" in rel.lower() else "gemini-cli"
             session = state.get('session_id')
+            position = 0
+            numeric_paths = set()
             retired = []
             occurrences = state.get('occurrences') or {}
             rows = []
@@ -830,8 +866,16 @@ def scan_gemini(db, report):
                             raise ValueError('invalid usage')
                         mid = _gemini_message_key(d, ts, model, occurrences)
                         uid = f'g:{rel}:{mid}'
+                        if replay_positions:
+                            if not session and d.get('id') is not None and mid.isdigit():
+                                numeric_paths.add(mid)
+                            if not d.get('id') and str(position) not in numeric_paths:
+                                retired.append((f'g:{rel}:{position}',))
+                        position += 1
                         if session and d.get('id') is not None:
                             uid = _gemini_uid(session, mid)
+                            if version == 1 and mid.isdigit():
+                                real_ids.add(uid)
                             if session not in legacy:
                                 legacy[session] = {}
                                 for old in db.query("SELECT * FROM records WHERE session=? AND uid GLOB 'g:*'", (session,)):
@@ -839,7 +883,7 @@ def scan_gemini(db, report):
                                     if match:
                                         legacy[session].setdefault(match[2], []).append((match[1], old))
                             for old_path, old in legacy[session].get(mid, ()):
-                                if old_path == rel or not (root / old_path).exists():
+                                if old_path == rel or (not mid.isdigit() and not (root / old_path).exists()):
                                     rows.append(dict(old, uid=uid))
                                     retired.append((old['uid'],))
                         rows.append({
@@ -849,24 +893,22 @@ def scan_gemini(db, report):
                             "session": session or path.stem, "cache_write": 0, **u,
                         })
                         if len(rows) >= 512:
-                            n_rows += db.upsert_records(rows)
-                            rows = []
+                            n_rows += _store_gemini_rows(db, rows, retired)
+                            rows, retired = [], []
                     except (ValueError, TypeError, AttributeError, OverflowError):
                         skipped += 1
-            n_rows += db.upsert_records(rows)
-            if retired:
-                from .db import _lock
-                with _lock, db.conn:
-                    db.conn.executemany('DELETE FROM records WHERE uid=?', retired)
+            n_rows += _store_gemini_rows(db, rows, retired)
             if res:
                 skipped += res['skipped']
                 res['commit']({'session_id': session, 'occurrences': occurrences})
             else:
-                db.set_file(path, st.st_mtime, st.st_size, st.st_size, {})
+                db.set_file(path, st.st_mtime, st.st_size, st.st_size, {'message_uids': True})
         except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             skipped += 1
-    if migrate:
-        db.set_kv('gemini_message_uids', 1)
+    if version == 1:
+        _repair_gemini_positions(db, real_ids)
+    elif migrate:
+        db.set_kv('gemini_message_uids', 2)
     report["gemini"] = {"files": n_files, "new_records": n_rows, "skipped": skipped,
                         "skipped_large": skipped_large, "dirs": [str(root), *paths.load_config().get('extra_paths', {}).get('gemini', [])]}
 

@@ -48,7 +48,7 @@ def _codex_titles():
 
 
 def build(db, limits=None):
-    """All datasets as {name: rows}; used by --export and by the local dashboard."""
+    """The five file-export datasets as {name: rows}."""
     q = db.query
     now = time.time()
     lday = "date(ts,'unixepoch','localtime')"
@@ -110,6 +110,7 @@ def build(db, limits=None):
         s["minutes"] = round((s["end"] - s["start"]) / 60)
         s["start"] = datetime.fromtimestamp(s["start"]).strftime("%Y-%m-%d %H:%M")
         s.pop("end")
+        s['projects'] = s['project']
 
     limit_rows = []
     lim = all_limits(db) if limits is None else limits
@@ -126,17 +127,7 @@ def build(db, limits=None):
                     "observed_at": datetime.fromtimestamp(a["fetched_at"]).strftime("%Y-%m-%d %H:%M") if a.get("fetched_at") else "",
                 })
 
-    details = dashboard_rows(db, now)
-    for srow in sessions:
-        srow['projects'] = srow['project']
-    unpriced = []
-    for r in q("SELECT model, source, SUM(input+output+cache_write+cache_read) tokens FROM records "
-               "WHERE ts>=? AND ts<=? GROUP BY model, source HAVING tokens>0 ORDER BY tokens DESC",
-               (now - 90 * 86400, now)):
-        if price_for(r['model']) is None:
-            unpriced.append({'model': r['model'], 'tool': _source_name(r['source']), 'tokens': r['tokens']})
-    return {'daily': daily, 'projects': projects, 'hours': hours, 'sessions': sessions, 'limits': limit_rows,
-            **details, 'limits_raw': _limits_raw(lim), 'unpriced': unpriced}
+    return {'daily': daily, 'projects': projects, 'hours': hours, 'sessions': sessions, 'limits': limit_rows}
 
 
 def dashboard_rows(db, now):
@@ -165,22 +156,10 @@ def dashboard_rows(db, now):
     return {"daily_detail": detail, "hours_detail": hours_detail, "prices": prices}
 
 
-def _limits_raw(lim):
-    """Limits with epoch times, grouped per account, for the live dashboard."""
-    out = []
-    for src, l in lim.items():
-        accts = l.get("accounts") or ([{"plan": l.get("plan"), "windows": l.get("windows", []),
-                                        "fetched_at": l.get("fetched_at")}] if l.get("windows") else [])
-        out.append({"tool": _source_name(src), "source": src, "status": l.get("status"), "message": l.get("message", ""),
-                    "plan": l.get("plan"), "accounts": accts})
-    return out
-
-
 def export(db, folder):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    files = {f"{k}.json": v for k, v in build(db).items()
-             if k in ("daily", "projects", "hours", "sessions", "limits")}
+    files = {f"{k}.json": v for k, v in build(db).items()}
     for name, rows in files.items():
         (folder / name).write_text(json.dumps(rows, ensure_ascii=False, default=list), encoding="utf-8")
     return {n: len(r) for n, r in files.items()}

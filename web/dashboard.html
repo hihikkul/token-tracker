@@ -346,8 +346,6 @@ svg text { fill: var(--muted); font-family: var(--mono); font-size: 11px; }
 .tm g:focus-visible rect { stroke: var(--ink); stroke-width: 2; }
 .tm text { pointer-events: none; font-family: var(--font); }
 
-@media (max-width: 720px) { .hide-n { display: none; } }
-
 @media (prefers-reduced-motion: no-preference) {
   .fade { animation: fade .35s cubic-bezier(.16, 1, .3, 1) both; }
   @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
@@ -799,7 +797,6 @@ function models() {
   const by = d3.rollups(R, (v) => ({ t: d3.sum(v, (r) => r.tokens), c: d3.sum(v, (r) => r.cost_usd || 0), priced: v.some((r) => r.cost_usd != null) }), (r) => r.model).sort((a, b) => b[1].t - a[1].t);
   const total = d3.sum(by, (d) => d[1].t) || 1;
   $('model-sub').textContent = `${rangeLabel()}, ${by.length}개`;
-  if (false) $('share').replaceChildren(...by.map(([m, v]) => { const s = el('span'); s.style.flex = String(v.t); s.style.background = color(m); s.style.opacity = st.model && st.model !== m ? .3 : 1; return s; }));
   const maxT = d3.max(by, (d) => st.unit === 'cost' ? d[1].c : d[1].t) || 1;
   const head = el('div', 'm mhead mfull'); head.append(el('span', '', '모델'), el('span', 'bar2', ''), el('span', 'num', '토큰'), el('span', 'num', '비중'), el('span', 'num', 'API 환산'));
   const box = $('models');
@@ -881,7 +878,7 @@ function mix() {
   const R = rows(), card = $('mix-card');
   const T = Object.fromEntries(PARTS.map(([k]) => [k, d3.sum(R, (r) => r[k] || 0)]));
   const C = Object.fromEntries(PARTS.map(([k]) => [k, d3.sum(R, (r) => { const p = priceOf(r.model, r.peak); return p ? (r[k] || 0) * (p[k] || 0) / 1e6 : 0; })]));
-  const save = d3.sum(R, (r) => { const p = priceOf(r.model, r.peak); return p ? (r.cache_read || 0) * (p.input - p.cache_read) / 1e6 : 0; });
+  const save = d3.sum(R, (r) => { const p = priceOf(r.model, r.peak); return p ? (r.cache_read || 0) * (p.input - (p.cache_read ?? 0)) / 1e6 : 0; });
   const inAll = T.input + T.cache_read + T.cache_write, total = inAll + T.output;
   $('mix-sub').textContent = rangeLabel();
   $('x-hit').textContent = inAll ? (100 * T.cache_read / inAll).toFixed(1) + '%' : '-';
@@ -1081,7 +1078,7 @@ function settingsView() {
   form.elements.ollama_enabled.checked = !!ollama?.enabled;
   if (ollama?.url) $('ollamaUrl').textContent = ollama.url;
   $('ollamaStatus').textContent = !ollama ? '상태 확인 불가' :
-    '상태: ' + (!ollama.enabled ? '꺼짐' : ollama.listening ? '켜짐' : '포트 사용 중');
+    '상태: ' + (!ollama.enabled ? '꺼짐' : ollama.listening ? '켜짐' : ollama.error ? 'Ollama 주소가 중계 자신을 가리켜서 시작하지 않았어요' : '포트 사용 중');
 }
 function openSettings() { st.view = 'settings'; writeHash(); render(); loadSettings(); scrollTo(0,0); }
 $('settingsBtn').onclick = openSettings;

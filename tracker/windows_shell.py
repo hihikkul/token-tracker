@@ -1,6 +1,5 @@
 """Windows taskbar pin metadata, separate from the live usage gauge."""
 import ctypes
-import os
 import uuid
 from ctypes import wintypes
 

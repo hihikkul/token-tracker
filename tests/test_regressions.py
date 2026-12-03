@@ -1,6 +1,7 @@
 import unittest
 import copy
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -66,12 +67,13 @@ class Regressions(unittest.TestCase):
             {'label': '5시간', 'used_percent': 14},
             {'label': '주간', 'used_percent': 100},
         ]}
-        self.assertEqual(widget.Widget.__new__(widget.Widget)._five_hour(limit)['label'], '주간')
+        self.assertEqual(widget.Widget.__new__(widget.Widget)._most_used_window(limit)['label'], '주간')
 
     def test_export_does_not_fetch_limits_when_snapshot_given(self):
         db = DB(':memory:')
-        with patch.object(export, 'all_limits', side_effect=AssertionError('network fetch')):
-            self.assertEqual(export.build(db, limits={})['daily_detail'], [])
+        with patch.object(export, '_codex_titles', return_value={}), patch.object(export, 'all_limits') as fetch:
+            self.assertEqual(export.build(db, limits={})['limits'], [])
+        fetch.assert_not_called()
 
     def test_google_quota_handles_zero_and_missing_amount(self):
         windows = google_limits.quota_windows({'buckets': [
@@ -90,8 +92,12 @@ class Regressions(unittest.TestCase):
 
     def test_disabled_providers_are_not_called(self):
         with patch.object(sources, 'enabled', return_value=['chatgpt']), \
-             patch.object(limits, 'fetch_claude', side_effect=AssertionError('disabled')):
+                patch.dict(os.environ, {'DEEPSEEK_API_KEY': ''}), \
+                patch.object(limits, 'fetch_claude') as claude, patch.object(limits, 'codex_limits') as codex, \
+                patch.object(google_limits, 'fetch') as google, patch.object(limits, 'fetch_deepseek') as deepseek:
             result = limits.all_limits(DB(':memory:'))
+        for provider in (claude, codex, google, deepseek):
+            provider.assert_not_called()
         self.assertEqual(list(result), ['chatgpt'])
         self.assertEqual(result['chatgpt']['status'], 'unsupported')
 

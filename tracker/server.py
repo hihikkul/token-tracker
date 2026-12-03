@@ -34,8 +34,9 @@ def make_handler(engine):
         with cache_lock:
             now = time.time()
             sig = engine.db.query('SELECT (SELECT COUNT(*) FROM records) AS n, '
-                                  '(SELECT MAX(ts) FROM records WHERE ts<=?) AS last', (now,))[0]
-            key = (sig['n'], sig['last'], engine.db.record_generation, pricing.generation, names)
+                                  '(SELECT MAX(ts) FROM records WHERE ts<=?) AS last, data_version '
+                                  'FROM pragma_data_version', (now,))[0]
+            key = (sig['n'], sig['last'], sig['data_version'], engine.db.record_generation, pricing.generation, names)
             if key != cache_key:
                 data = export.dashboard_rows(engine.db, now)
                 for field in ('daily_detail', 'hours_detail'):
@@ -219,6 +220,14 @@ def make_handler(engine):
                 return self._send(200, {'ok': True, 'state': ranking.state(),
                                         **({'code': joined['code']} if joined else {})})
             if path == "/api/settings":
+                relay = b.get('ollama')
+                if isinstance(relay, dict) and 'upstream' in relay:
+                    try:
+                        local = ollama.loopback_upstream(relay['upstream'])
+                    except ValueError:
+                        local = False
+                    if not local:
+                        return self._send(400, {'error': 'Ollama 주소는 이 PC의 루프백 주소만 설정할 수 있어요.'})
                 with paths.config_lock():  # nothing else may save between this read and the write
                     cfg = paths.load_config()
                     selected = b.get('sources')
@@ -258,7 +267,6 @@ def make_handler(engine):
                         wc['opacity'] = opacity
                     if isinstance(b.get('auto_update'), bool):
                         cfg['auto_update'] = b['auto_update']
-                    relay = b.get('ollama')
                     if isinstance(relay, dict):
                         cfg['ollama'] = ollama.config(relay, cfg.get('ollama'))
                     if not paths.save_config(cfg):

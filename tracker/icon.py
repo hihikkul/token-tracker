@@ -118,11 +118,6 @@ def render(size, frac=0.72, color=ACCENT, text=None, bars=False, flat_bg=None, t
     return out
 
 
-def _in_gauge(px, py, c):
-    th = math.degrees(math.atan2(px - c, -(py - c))) % 360
-    return (th - START) % 360 <= SWEEP
-
-
 def png(rows):
     h, w = len(rows), len(rows[0]) // 4
     raw = b"".join(b"\x00" + bytes(r) for r in rows)
@@ -146,33 +141,33 @@ def app_png(size):
     return png(render(size, 0.72, ACCENT, bars=True))
 
 
-def write_ico(path, sizes=(16, 20, 24, 32, 40, 48, 64, 128, 256)):
-    imgs = [app_png(s) for s in sizes]
-    head = struct.pack("<HHH", 0, 1, len(imgs))
-    off = 6 + 16 * len(imgs)
+def _ico(images):
+    head = struct.pack("<HHH", 0, 1, len(images))
+    off = 6 + 16 * len(images)
     dirs = b""
-    for s, data in zip(sizes, imgs):
+    for s, data in images.items():
         dirs += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(data), off)
         off += len(data)
-    with open(path, "wb") as f:
-        f.write(head + dirs + b"".join(imgs))
+    return head + dirs + b"".join(images.values())
 
 
-def write_gauge_ico(path, key):
-    if key is None:
-        return write_ico(path, (16, 32, 48))
-    left, source = key
-    from .widget import ring_color, rgb
-    sizes = (16, 32, 48)
-    images = [gauge_png(size, left / 100, rgb(ring_color(source, 100 - left)),
-                        str(left) if left < 100 else None) for size in sizes]
-    offset = 6 + 16 * len(images)
-    entries = []
-    for size, data in zip(sizes, images):
-        entries.append(struct.pack('<BBBBHHII', size, size, 0, 0, 1, 32, len(data), offset))
-        offset += len(data)
+def write_ico(path, sizes=(16, 20, 24, 32, 40, 48, 64, 128, 256)):
     with open(path, 'wb') as stream:
-        stream.write(struct.pack('<HHH', 0, 1, len(images)) + b''.join(entries) + b''.join(images))
+        stream.write(_ico({s: app_png(s) for s in sizes}))
+
+
+def _taskbar_pngs(key, sizes):
+    if key is None:
+        return {s: app_png(s) for s in sizes}
+    from .widget import ring_color, rgb
+    left, source = key
+    color = rgb(ring_color(source, 100 - left))
+    return {s: gauge_png(s, left / 100, color, str(left) if left < 100 else None) for s in sizes}
+
+
+def taskbar_images(key, windows):
+    imgs = _taskbar_pngs(key, (16, 32, 48, 64) if windows else (32, 64))
+    return (imgs[32], imgs[64]), _ico({s: imgs[s] for s in (16, 32, 48)}) if windows else None
 
 
 if __name__ == "__main__":  # regenerate assets/: python -m tracker.icon

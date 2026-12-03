@@ -315,17 +315,21 @@ def _call(method, path, body=None, token=None, cfg=None):
                 e.close()
                 continue
             try:
-                msg = json.loads(e.read().decode("utf-8")).get("error")
+                obj = json.loads(e.read().decode("utf-8"))
+                msg = obj.get('error') if isinstance(obj, dict) else None
+                if not isinstance(msg, str):
+                    msg = None
             except (ValueError, OSError):
                 msg = None
             finally:
                 e.close()
-            if token and path.startswith('/v1/global/') and (e.code in (401, 403) or
-                    (e.code == 404 and msg in ('member not found', 'membership not found', 'bad token'))):
-                raise MembershipExpired('전체 랭킹 참가 정보가 만료됐습니다. 다시 참가해 주세요.')
+            if token and e.code == 401 and msg == 'bad token':
+                if path.startswith('/v1/global/'):
+                    raise MembershipExpired('전체 랭킹 참가 정보가 만료됐습니다. 다시 참가해 주세요.')
+                raise MembershipExpired('Membership expired. Join the group again.')
+            detail = f'Server error {e.code}: {msg}' if msg else f'Server error {e.code}'
             raise RankingError({"group not found": "Invite code not found", "group is full": "Group is full (50 members maximum)",
-                                "bad token": "Membership expired. Join the group again.",
-                                "not found": "The ranking server needs an update"}.get(msg, msg or f"Server error {e.code}"))
+                                "not found": "The ranking server needs an update"}.get(msg, detail))
         except urllib.error.URLError as e:  # no response yet: the request may be repeated elsewhere
             failure = _connection_error(e)
         except (TimeoutError, OSError, ValueError) as e:
@@ -436,20 +440,34 @@ def join(code, nick):
     return res
 
 
+_pending_leaves = set()  # confirmed deletions whose local save needs retrying
+
+
+def _leave(cfg, token, code=None):
+    path = f'/v1/groups/{code}/me' if code else '/v1/global/me'
+    key = (server_url(cfg), path, token)
+    if token and key not in _pending_leaves:
+        try:
+            _call('DELETE', path, token=token, cfg=cfg)
+        except MembershipExpired:
+            pass  # already absent on the server
+    with paths.config_lock():
+        cfg = paths.load_config()
+        if code:
+            cfg['ranking_groups'] = [g for g in _groups(cfg) if (g['code'], g['token']) != (code, token)]
+        elif (cfg.get('ranking_global') or {}).get('token') == token:
+            cfg['ranking_global'] = {}
+        if not paths.save_config(cfg):
+            _pending_leaves.add(key)
+            raise RankingError('서버에서는 이미 탈퇴했지만 이 PC에 저장하지 못했습니다. 쓰기 권한을 확인한 뒤 다시 탈퇴를 눌러 주세요.')
+        _pending_leaves.discard(key)
+
+
 def leave(code=None):
     cfg = paths.load_config()
     group = _group(cfg, code)
-    if not group:
-        return
-    try:
-        _call('DELETE', f"/v1/groups/{group['code']}/me", token=group['token'], cfg=cfg)
-    except RankingError as error:
-        if str(error) not in ('bad token', 'Membership expired. Join the group again.'):
-            raise  # keep the token so deletion can be retried after a connection failure
-    with paths.config_lock():
-        cfg = paths.load_config()
-        cfg['ranking_groups'] = [g for g in _groups(cfg) if g['code'] != group['code']]
-        paths.save_config(cfg)
+    if group:
+        _leave(cfg, group['token'], group['code'])
 
 
 def set_nick(code=None, nick=None):
@@ -574,21 +592,12 @@ def global_join(nick):
 def global_leave():
     cfg = paths.load_config()
     g = cfg.get("ranking_global") or {}
-    if g.get('token'):
-        # Keep the token on connection failures so deletion can be retried. Otherwise
-        # the UI would promise erased records while leaving an unreachable orphan.
-        try:
-            _call('DELETE', '/v1/global/me', token=g['token'], cfg=cfg)
-        except MembershipExpired:
-            pass
-        except RankingError as error:
-            if str(error) not in ('bad token', 'Membership expired. Join the group again.'):
-                raise
-    paths.update_config(lambda cfg: cfg.update(ranking_global={}))
+    _leave(cfg, g.get('token'))
 
 
 def global_set_nick(nick):
-    paths.update_config(lambda cfg: cfg.setdefault("ranking_global", {}).update(nick=nick))
+    if not paths.update_config(lambda cfg: cfg.setdefault("ranking_global", {}).update(nick=nick)):
+        raise RankingError('닉네임을 저장하지 못했습니다. 설정 파일의 쓰기 권한을 확인하세요.')
     _last_sync["t"] = 0.0
 
 

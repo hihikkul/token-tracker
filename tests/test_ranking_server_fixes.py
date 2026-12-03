@@ -1,6 +1,8 @@
 import copy
 import io
 import json
+import tempfile
+from pathlib import Path
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -70,10 +72,12 @@ class RankingServerFixes(unittest.TestCase):
 
     def test_global_expiration_clears_only_expired_member_not_network_errors(self):
         from urllib.error import HTTPError, URLError
-        for code, message, expired in [(401,'bad token',True), (403,'denied',True),
-                                       (404,'member not found',True), (404,'not found',False), (0,'offline',False)]:
+        for code, message, expired in [(401,'bad token',True), (401,'unauthorized',False), (401,b'<html>login</html>',False),
+                                       (403,'bad token',False), (403,b'[]',False), (404,'bad token',False),
+                                       (404,'member not found',False), (404,'not found',False), (0,'offline',False)]:
             self.cfg['ranking_global'] = {'token':'old', 'nick':'name'}
-            error = (HTTPError('https://example.invalid', code, '', {}, io.BytesIO(json.dumps({'error':message}).encode()))
+            body = message if isinstance(message, bytes) else json.dumps({'error':message}).encode()
+            error = (HTTPError('https://example.invalid', code, '', {}, io.BytesIO(body))
                      if code else URLError('offline'))
             with self.subTest(code=code, message=message), patch.object(ranking, 'sync'), \
                     patch.object(ranking.urllib.request, 'urlopen', side_effect=error):
@@ -82,6 +86,34 @@ class RankingServerFixes(unittest.TestCase):
                 self.assertEqual(ranking.global_state()['joined'], not expired)
                 self.assertEqual(ranking.global_state()['expired'], expired)
                 self.assertEqual(self.cfg['ranking_groups'][0]['token'], 'private')
+
+    def test_leave_reports_local_save_failure_and_retries_only_local_change(self):
+        self.cfg['ranking_global'] = {'token': 'global'}
+        for route, field in (('leave', 'ranking_groups'), ('global/leave', 'ranking_global')):
+            with self.subTest(route=route):
+                handler, _ = self.handler('/api/ranking/' + route)
+                handler._body = Mock(return_value={'code': 'AAAA-BBBB'})
+                with patch.object(ranking, '_call', return_value={'ok': True}) as delete:
+                    with patch.object(ranking.paths, 'save_config', return_value=False):
+                        handler.do_POST()
+                    response = handler._send.call_args.args[1]
+                    self.assertIn('서버에서는 이미 탈퇴', response['error'])
+                    self.assertNotIn('ok', response)
+                    self.assertTrue(self.cfg[field])
+                    handler.do_POST()
+                    self.assertTrue(handler._send.call_args.args[1]['ok'])
+                    self.assertFalse(self.cfg[field])
+                    delete.assert_called_once()
+
+    def test_failed_global_nick_save_returns_error(self):
+        self.cfg['ranking_global'] = {'token': 'global', 'nick': 'original'}
+        handler, _ = self.handler('/api/ranking/global/nick')
+        handler._body = Mock(return_value={'nick': 'new'})
+        with patch.object(ranking.paths, 'save_config', return_value=False), patch.object(ranking, 'sync') as sync:
+            handler.do_POST()
+        self.assertIn('저장', handler._send.call_args.args[1]['error'])
+        self.assertEqual(self.cfg['ranking_global']['nick'], 'original')
+        sync.assert_not_called()
 
     def test_groups_never_receive_tokens_when_global_also_syncs(self):
         self.cfg['ranking_global'] = {'token':'global'}
@@ -146,11 +178,10 @@ class RankingServerFixes(unittest.TestCase):
 
     def test_group_leave_success_or_bad_token_discards_membership(self):
         member = copy.deepcopy(self.cfg['ranking_groups'])
-        for failure in (None, 'bad token', 'Membership expired. Join the group again.'):
+        for failure in (None, ranking.MembershipExpired('bad token')):
             with self.subTest(failure=failure):
                 self.cfg['ranking_groups'] = copy.deepcopy(member)
-                error = ranking.RankingError(failure) if failure else None
-                with patch.object(ranking, '_call', side_effect=error, return_value={'ok': True}) as call:
+                with patch.object(ranking, '_call', side_effect=failure, return_value={'ok': True}) as call:
                     ranking.leave('AAAA-BBBB')
                 self.assertEqual(call.call_args.args[:2], ('DELETE', '/v1/groups/AAAA-BBBB/me'))
                 self.assertEqual(self.cfg['ranking_groups'], [])
@@ -329,6 +360,23 @@ class RankingServerFixes(unittest.TestCase):
             self.record('claude', input=200, ts=123)  # count and latest timestamp unchanged
             handler.do_GET()
             self.assertEqual(build.call_count, 3)
+
+    def test_dashboard_sees_update_from_another_connection(self):
+        handler, engine = self.handler('/api/data')
+        with tempfile.TemporaryDirectory() as tmp:
+            reader = DB(Path(tmp) / 'usage.db')
+            writer = DB(reader.path)
+            try:
+                engine.db = reader
+                row = dict(uid='same', source='claude', model='claude-sonnet', ts=123, input=12)
+                for n in (12, 34):
+                    writer.upsert_records([dict(row, input=n)])
+                    handler.do_GET()
+                    detail, = handler._send.call_args.args[1]['daily_detail']
+                    self.assertEqual(detail['input'], n)
+            finally:
+                writer.conn.close()
+                reader.conn.close()
 
     def test_payg_spend_is_separate_and_never_uploaded(self):
         self.record('subscription', input=1000000)

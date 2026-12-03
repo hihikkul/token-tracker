@@ -272,25 +272,19 @@ class PricingStatsFixes(unittest.TestCase):
         names = {'DeepSeek', 'Other models', 'Late Provider'}
         with patch.object(export.time, 'time', return_value=utc('2026-11-17T12:00:00')):
             result = export.build(self.db, limits=limits)
-        for dataset in ('daily', 'daily_detail', 'hours_detail', 'sessions', 'limits', 'limits_raw', 'unpriced'):
+            result.update(export.dashboard_rows(self.db, export.time.time()))
+        for dataset in ('daily', 'daily_detail', 'hours_detail', 'sessions', 'limits'):
             with self.subTest(dataset=dataset):
                 self.assertEqual({r['tool'] for r in result[dataset]}, names)
         self.assertEqual(set(result['projects'][0]['tools'].split(', ')), names)
 
-    def test_unpriced_last_90_days_positive_tokens_grouped_and_sorted(self):
-        now = utc('2026-11-17T12:00:00')
-        self.record('review1', source='codex', model='codex-auto-review', ts=now - 1, input=30)
-        self.record('review2', source='codex', model='codex-auto-review', ts=now, output=40)
-        self.record('unknown', source='other', model='unlisted', ts=now - 90 * 86400, cache_read=20)
-        self.record('old', model='old-unlisted', ts=now - 90 * 86400 - 1, input=10000)
-        self.record('future', model='future-unlisted', ts=now + 1, input=20000)
-        self.record('priced', model='claude-sonnet', ts=now, input=30000)
-        self.record('empty', model='zero-unlisted', ts=now, reasoning=123)
-        with patch.object(export.time, 'time', return_value=now):
-            result = export.build(self.db, limits={})
-        self.assertEqual(result['unpriced'], [
-            {'model': 'codex-auto-review', 'tool': 'Codex', 'tokens': 70},
-            {'model': 'unlisted', 'tool': 'Other models', 'tokens': 20}])
+    def test_file_export_skips_dashboard_aggregates(self):
+        self.record('turn', ts=1, input=10)
+        with patch.object(export, 'all_limits', return_value={}), patch.object(export, 'dashboard_rows') as detail:
+            counts = export.export(self.db, self.root)
+        detail.assert_not_called()
+        self.assertEqual(counts, {'daily.json': 1, 'projects.json': 1, 'hours.json': 1,
+                                  'sessions.json': 1, 'limits.json': 0})
 
     def test_export_every_priced_aggregate_uses_peak_sql(self):
         now = utc('2026-11-16T12:00:00')
@@ -300,6 +294,7 @@ class PricingStatsFixes(unittest.TestCase):
                         input=1000000, output=1000000, cache_read=1000000, cache_write=1000000)
         with patch.object(export.time, 'time', return_value=now):
             result = export.build(self.db, limits={})
+            result.update(export.dashboard_rows(self.db, now))
         expected = (.66 + 1.98 + .022) * 6
         for dataset in ('daily', 'daily_detail', 'projects', 'sessions'):
             with self.subTest(dataset=dataset):

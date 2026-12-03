@@ -38,7 +38,9 @@ DeepSeek처럼 다른 AI를 쓴 기록이 로그에 나오면 그 AI도 자동�
 
 기존 사용자는 자동 업데이트 기능이 들어간 버전까지 **DMG를 한 번 직접 설치**해야 해요. 그다음부터는 앱과 설치 폴더에 쓰기 권한이 있으면(예: 관리자 계정의 `/Applications`) 위젯이 새 버전을 받아 설치하고 다시 열어요. 자동 업데이트를 꺼 두면 **Check for Updates**로 직접 시작할 수 있어요.
 
-앱이 직접 받은 DMG는 브라우저로 받은 파일과 달리 "확인되지 않은 개발자" 경고가 다시 뜨지 않아요. 대신 받은 파일이 GitHub에 기록된 SHA-256 값과 일치하고, 안의 앱이 Token Tracker(번들 ID)이며 버전이 맞을 때만 교체하고, 교체 중 문제가 생기면 원래 앱으로 되돌려요. 쓰기 권한이 없거나 확인에 실패하면 기존 앱을 유지하고 위젯 우클릭 메뉴에 **Download vX**를 표시해요. 기록과 설정은 앱 밖의 `~/Library/Application Support/TokenTracker`에 그대로 남아요.
+앱이 직접 받는 DMG에는 브라우저의 다운로드 표시가 붙지 않아 "확인되지 않은 개발자" 경고는 다시 뜨지 않을 것으로 예상해요. 다만 macOS 13 이상에서는 **앱 관리(App Management)** 권한을 요청할 수 있고, 모든 버전에서 확인한 것은 아니에요.
+
+업데이트는 GitHub 릴리스만 신뢰해요. 받은 파일의 SHA-256 값을 같은 릴리스에 올라온 값과 비교하므로 별도의 서명 검증은 아니에요. 앱의 번들 ID와 버전까지 확인한 뒤에만 교체해요. 쓰기 권한이 없거나 확인에 실패하면 기존 앱을 유지하고 위젯 우클릭 메뉴에 **Download vX**를 표시해요. 기록과 설정은 앱 밖의 `~/Library/Application Support/TokenTracker`에 그대로 남아요.
 
 ## 위젯 (Usage Limits)
 
@@ -81,7 +83,7 @@ Ollama는 토큰 사용량을 로그로 남기지 않아요. 그래서 트래커
 
 ### 2. 앱의 Ollama 주소 바꾸기
 
-Ollama를 쓰는 앱에서 주소의 포트만 `11434` → `11435`로 바꾸면 돼요.
+Claude Code와 Codex는 각 앱의 로그에서 이미 사용량을 읽으므로 중계 주소를 쓸 필요가 없어요. 아래 앱은 Ollama 주소의 포트만 `11434` → `11435`로 바꾸면 돼요.
 
 | 앱 | 바꾸는 곳 | 넣을 값 |
 |---|---|---|
@@ -90,7 +92,6 @@ Ollama를 쓰는 앱에서 주소의 포트만 `11434` → `11435`로 바꾸면 
 | Ollama 명령어 (`ollama run`) | 실행하는 창에서만 `OLLAMA_HOST` 지정 | 아래 예시 참고 |
 | Python `ollama` 패키지 | `Client(host=...)` | `http://127.0.0.1:11435` |
 | OpenAI SDK·호환 앱 | `base_url` (끝에 `/v1`) | `http://127.0.0.1:11435/v1` |
-| Claude Code | `ANTHROPIC_BASE_URL` | `http://127.0.0.1:11435` |
 
 예시:
 
@@ -113,11 +114,6 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:11435/v1", api_key="ollama")
 ```
 
-```powershell
-# Claude Code로 Ollama 모델 쓰기 (PowerShell)
-$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:11435"; $env:ANTHROPIC_AUTH_TOKEN = "ollama"; claude --model qwen2.5-coder:3b
-```
-
 > `OLLAMA_HOST`는 시스템 환경 변수로 영구 설정하지 마세요. Ollama 서버도 이 값을 읽어서 `11435`에서 뜨려고 하다가 트래커와 부딪혀요. 위 예시처럼 실행하는 창에서만 지정하세요.
 
 ### 3. 기록 확인
@@ -132,7 +128,7 @@ $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:11435"; $env:ANTHROPIC_AUTH_TOKEN = 
 
 ### 고급 설정
 
-Ollama 서버가 다른 주소에서 실행 중이면 트래커를 시작할 때 `OLLAMA_HOST`를 설정하거나, `config.json`의 `ollama.upstream`(예: `http://127.0.0.1:11434`)을 지정하세요. `11435` 포트를 다른 프로그램이 쓰고 있으면 `config.json`의 `ollama.port`를 바꾸고 트래커를 다시 실행하세요.
+Ollama 서버가 다른 주소에서 실행 중이면 트래커를 시작할 때 `OLLAMA_HOST`를 설정하거나, `config.json`의 `ollama.upstream`(예: `http://127.0.0.1:11434`)을 지정하세요. 대시보드에서는 이 PC의 주소만 지정할 수 있어요. 다른 PC의 Ollama에 연결하려면 `config.json`을 직접 고치세요. `11435` 포트를 다른 프로그램이 쓰고 있으면 `config.json`의 `ollama.port`를 바꾸고 트래커를 다시 실행하세요.
 
 ## 쌀먹 비율
 
@@ -178,7 +174,7 @@ Ollama 서버가 다른 주소에서 실행 중이면 트래커를 시작할 때
 - 웹 항목은 선택할 수 있지만 Codex/Gemini CLI 기록을 웹 사용량으로 대신 표시하지 않아요. Antigravity가 토큰 기록을 제공하지 않는 버전이면 한도만 표시돼요. Gemini CLI는 먼저 CLI에서 로그인하고, Antigravity는 앱을 실행해주세요.
 - Claude Code는 기본 30일이 지나면 로그를 지우지만, 트래커가 한 번 읽은 기록은 `usage.db`에 계속 남아요. 켜 둘수록 기록이 길어집니다.
 - 비용은 **API 정가로 환산한 추정치**예요. 구독 실제 청구액이 아닙니다 (일부 모델은 공식이 아닌 가격표 기준이라 확인을 권해요).
-- 기본 가격표는 하루에 한 번 GitHub에서 갱신해요. 가격표에 없는 모델의 단가는 LiteLLM에서 찾고, 거기에도 없으면 OpenRouter에서 찾아 자동으로 적용해요. 직접 정한 단가를 쓰려면 기록 폴더(`%LOCALAPPDATA%\TokenTracker`, Mac은 `~/Library/Application Support/TokenTracker`)의 `prices.json`에 같은 형식으로 추가하세요. 같은 모델 패턴에 직접 정한 단가가 있으면 자동으로 받은 값보다 우선하고, 앱을 업데이트해도 그대로 남아요.
+- 기본 가격표는 하루에 한 번 GitHub에서 갱신해요. 가격표에 없는 모델의 단가는 LiteLLM에서 찾고, 거기에도 없으면 OpenRouter에서 찾아 자동으로 적용해요. 이렇게 찾은 단가는 모델을 만든 회사의 정가가 아니라 재판매 업체나 API 중계 서비스의 가격일 수 있어요. 직접 정한 단가를 쓰려면 기록 폴더(`%LOCALAPPDATA%\TokenTracker`, Mac은 `~/Library/Application Support/TokenTracker`)의 `prices.json`에 같은 형식으로 추가하세요. 같은 모델 패턴에 직접 정한 단가가 있으면 자동으로 받은 값보다 우선하고, 앱을 업데이트해도 그대로 남아요.
 - DeepSeek는 피크 시간(평일 UTC 01–04시, 06–10시, 한국 시간 10–13시, 15–19시)에 두 배 가격이라 기록 시각에 맞는 단가로 계산해요. 중국 공휴일 할인은 반영하지 않아요.
 
 ## 설정

@@ -1,4 +1,6 @@
 import http.client
+import io
+from email.message import Message
 import json
 import socket
 import threading
@@ -6,7 +8,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tracker import export, ollama, pricing, ranking, server, sources
 from tracker.db import DB
@@ -235,6 +237,86 @@ class OllamaRelay(unittest.TestCase):
             request(new, 'GET', '/api/tags')
 
 
+class RelayProtocol(unittest.TestCase):
+    def setUp(self):
+        h = self.handler = ollama.Handler.__new__(ollama.Handler)
+        h.command, h.path, h.request_version = 'POST', '/api/chat', 'HTTP/1.1'
+        h.server = Mock(server_port=11435, upstream=ollama._url(ollama.DEFAULT_UPSTREAM))
+        h.headers = Message()
+        h.headers['Host'] = '127.0.0.1:11435'
+        h.wfile = io.BytesIO()
+        h.rfile = io.BytesIO()
+        h.requestline = 'POST /api/chat HTTP/1.1'
+        factory = patch.object(http.client, 'HTTPConnection', autospec=True)
+        self.http = factory.start()
+        self.addCleanup(factory.stop)
+        self.conn = self.http.return_value
+        self.conn.sock = Mock()
+        self.response = self.conn.getresponse.return_value.__enter__.return_value
+        self.response.status, self.response.reason, self.response.length = 200, 'OK', None
+        self.response.headers = Message()
+        self.response.headers['Content-Type'] = 'application/json'
+        self.response.read1.side_effect = [b'{"model":"small","done":true,"eval_count":7}', b'']
+
+    def test_marks_forward_and_stops_marked_request(self):
+        self.handler._relay()
+        self.conn.putheader.assert_any_call('X-Token-Tracker-Relay', '1')
+        self.http.reset_mock()
+        self.handler.headers['X-Token-Tracker-Relay'] = '1'
+        self.handler.wfile = io.BytesIO()
+        self.handler._relay()
+        self.assertIn(b'HTTP/1.1 508 ', self.handler.wfile.getvalue())
+        self.http.assert_not_called()
+
+    def test_slow_upstream_gets_separate_connect_and_read_timeouts(self):
+        self.handler._relay()
+        self.http.assert_called_once_with('127.0.0.1', 11434, timeout=10)
+        self.conn.connect.assert_called_once_with()
+        self.conn.sock.settimeout.assert_called_once_with(3600)
+
+    def test_logged_clients_forward_but_are_not_recorded(self):
+        for ua, tracked in [('Claude-CLI/2', False), ('CODEX_cli/1', False), ('tool codex_cli', True)]:
+            with self.subTest(ua=ua):
+                self.response.read1.side_effect = [b'{"model":"tiny","done":true}', b'']
+                del self.handler.headers['User-Agent']
+                self.handler.headers['User-Agent'] = ua
+                self.handler._relay()
+                self.conn.getresponse.assert_called_once_with()
+                self.assertEqual(self.handler.server.db.upsert_records.called, tracked)
+                self.conn.reset_mock()
+                self.handler.server.db.reset_mock()
+
+    def test_finished_stream_is_recorded_after_flush_even_on_disconnect(self):
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect):
+                events = []
+                out = Mock(wraps=io.BytesIO())
+                self.handler.wfile = out
+                def flush():
+                    events.append('flush')
+                    self.assertEqual(out.write.call_args.args, (b'0\r\n\r\n',))
+                    if disconnect:
+                        raise ConnectionResetError()
+                out.flush.side_effect = flush
+                self.handler.server.db.upsert_records.side_effect = lambda rows: events.append(rows[0]['output'])
+                self.response.read1.side_effect = [b'{"model":"tiny","done":true,"eval_count":7}', b'']
+                self.handler._relay()
+                self.assertEqual(events, ['flush', 7])
+
+    def test_self_upstreams_fall_back_or_refuse_start(self):
+        for host in ('127.10.1.1', '[::1]', 'localhost'):
+            url = f'http://{host}:11435'
+            with self.subTest(host=host), patch.dict(ollama.os.environ, OLLAMA_HOST=url):
+                for cfg in ({}, {'upstream': url}):
+                    self.assertEqual(ollama.config(cfg)['upstream'], ollama.DEFAULT_UPSTREAM)
+        cfg = {'ollama': {'enabled': True, 'port': 11434, 'upstream': 'http://localhost:11434'}}
+        with patch.object(ollama, 'RelayServer') as bind:
+            ollama.start(Mock(), cfg)
+            bind.assert_not_called()
+            self.assertFalse(ollama.status(cfg)['listening'])
+            self.assertTrue(ollama.status(cfg)['error'])
+
+
 class OllamaIntegration(unittest.TestCase):
     def setUp(self):
         self.db = DB(':memory:')
@@ -294,7 +376,7 @@ class OllamaIntegration(unittest.TestCase):
                         dict(port=65536, upstream='http://localhost:65536'),
                         dict(port=1.5, upstream='http://u:p@localhost:11434'),
                         dict(port='1234', upstream='http://' + 'x' * 200 + ':11434')):
-                self.assertEqual(post(**bad), 200)
+                self.assertEqual(post(**bad), 200 if bad['upstream'] == 'http://localhost' else 400)
                 self.assertEqual(get(), expected)
             save.return_value = False
             # A failed write must not turn off a running relay.

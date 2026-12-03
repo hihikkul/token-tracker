@@ -236,6 +236,10 @@ def main():
 
         httpd, url = serve(engine, port=port, background=True)
         instance.publish(url)
+        try:
+            updater.cleanup_mac()
+        except Exception as exc:
+            updater.log(f'could not remove previous app: {exc}')
         if use_widget:
             Widget(engine, url).run()
         else:

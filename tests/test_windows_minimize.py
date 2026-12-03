@@ -1,6 +1,7 @@
 """Exercise the real Tk/Windows lifecycle; mocks cannot detect wrapper replacement."""
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -31,51 +32,35 @@ class WindowsMinimize(unittest.TestCase):
 
         cfg = {'auto_update': False, 'widget': {'taskbar': True},
                'sources': {key: key == 'claude' for key in widget.sources.names()}}
-        with patch.object(widget.paths, 'load_config', return_value=cfg):
-            bar = widget.Widget(Engine(), 'http://127.0.0.1:8765')
+        config = patch.object(widget.paths, 'load_config', return_value=cfg)
+        config.start()
+        self.addCleanup(config.stop)
+        bar = widget.Widget(Engine(), 'http://127.0.0.1:8765')
+        self.addCleanup(bar.root.destroy)
         user = ctypes.windll.user32
         user.IsIconic.argtypes = [wintypes.HWND]
         user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
         user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-        errors = []
-        original = []
+        def wait_for(condition):
+            deadline = time.monotonic() + 5
+            while True:
+                bar.root.update()
+                if condition():
+                    return
+                self.assertLess(time.monotonic(), deadline, 'window condition timed out')
+                time.sleep(.01)
 
-        def check_minimized():
-            hwnd = widget.Win.hwnd(bar.root)
-            self.assertEqual(hwnd, original[0])
-            self.assertTrue(user.IsIconic(hwnd))
-            self.assertFalse(bar.bar.winfo_ismapped())
+        wait_for(lambda: bar.bar.winfo_ismapped() and getattr(bar.root, '_native_icons', None))
+        original = widget.Win.hwnd(bar.root)
+        for _ in range(3):
+            bar.minimize()
+            wait_for(lambda: user.IsIconic(original) and not bar.bar.winfo_ismapped())
+            self.assertEqual(widget.Win.hwnd(bar.root), original)
             rect = wintypes.RECT()
-            user.GetWindowRect(hwnd, ctypes.byref(rect))
+            user.GetWindowRect(original, ctypes.byref(rect))
             self.assertLess(rect.left, -10000)  # no empty strip on the desktop
-            self.assertTrue(user.SendMessageW(hwnd, 0x7f, 1, 0))  # WM_GETICON
-            user.ShowWindow(hwnd, 9)  # taskbar restore uses SW_RESTORE
-
-        def check_restored():
-            self.assertEqual(widget.Win.hwnd(bar.root), original[0])
-            self.assertFalse(user.IsIconic(original[0]))
-            self.assertTrue(bar.bar.winfo_ismapped())
-            self.assertTrue(bar.root.overrideredirect())
-            self.assertTrue(user.SendMessageW(original[0], 0x7f, 1, 0))
-
-        def guard(fn):
-            def run():
-                try:
-                    fn()
-                except BaseException as error:
-                    errors.append(error)
-                    bar.root.quit()
-            return run
-
-        bar.root.after(300, guard(lambda: original.append(widget.Win.hwnd(bar.root))))
-        for start in (500, 1300, 2100):
-            bar.root.after(start, guard(bar.minimize))
-            bar.root.after(start + 300, guard(check_minimized))
-            bar.root.after(start + 650, guard(check_restored))
-        bar.root.after(2900, bar.root.quit)
-        try:
-            bar.root.mainloop()
-        finally:
-            bar.root.destroy()
-        if errors:
-            raise errors[0]
+            self.assertTrue(user.SendMessageW(original, 0x7f, 1, 0))  # WM_GETICON
+            user.ShowWindow(original, 9)  # taskbar restore uses SW_RESTORE
+            wait_for(lambda: not user.IsIconic(original) and bar.bar.winfo_ismapped()
+                     and bar.root.overrideredirect() and user.SendMessageW(original, 0x7f, 1, 0))
+            self.assertEqual(widget.Win.hwnd(bar.root), original)

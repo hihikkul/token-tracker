@@ -110,9 +110,7 @@ DEFAULT_CONFIG = {
     "subscription_plans": {},  # auto-detect until the user chooses a plan
     "widget": {"x": None, "y": None, "opacity": 0.96, "topmost": True,
                "taskbar": True,  # taskbar button whose icon shows the lowest remaining %
-               "show": ["claude", "codex"],  # tools shown in the widget (Gemini has no limits)
                "font": "", "number_font": ""},  # "" = Segoe UI Variable (Segoe UI on Windows 10)
-    "artifact_url": None,
     # group ranking (쌀숭이 랭킹); filled in from the dashboard's ranking page
     "ranking": {"server": ""},  # keep deployment/server overrides separate from membership
     "ranking_groups": [],

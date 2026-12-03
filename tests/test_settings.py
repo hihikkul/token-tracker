@@ -38,6 +38,29 @@ class Settings(unittest.TestCase):
         save.assert_called_once_with(cfg)
         engine.poke.assert_called_once()
 
+    def test_remote_ollama_rejected_before_saving_any_settings(self):
+        for host in ('192.0.2.1', 'example.invalid', 'localhost.example', '[::2]'):
+            handler, engine = self.handler()
+            handler._body = Mock(return_value={'auto_update': False, 'ollama': {'upstream': f'http://{host}:11434'}})
+            with patch.object(server.paths, 'save_config') as save:
+                handler.do_POST()
+            self.assertEqual(handler._send.call_args.args[0], 400)
+            save.assert_not_called()
+            engine.configure_ollama.assert_not_called()
+            engine.poke.assert_not_called()
+
+    def test_loopback_ollama_and_manually_configured_remote(self):
+        for host in ('localhost', '127.2.3.4', '[::1]', None):
+            handler, _ = self.handler()
+            url = f'http://{host or "example.invalid"}:11434'
+            cfg = {'ollama': {'upstream': url if host is None else server.ollama.DEFAULT_UPSTREAM}}
+            values = {'upstream': url} if host else {'enabled': True}
+            handler._body = Mock(return_value={'ollama': values})
+            with patch.object(server.paths, 'load_config', return_value=cfg), patch.object(server.paths, 'save_config'):
+                handler.do_POST()
+            handler._send.assert_called_once_with(200, {'ok': True})
+            self.assertEqual(cfg['ollama']['upstream'], url)
+
     def test_malformed_groups_are_ignored(self):
         handler, _ = self.handler()
         handler._body = Mock(return_value={'widget': 'invalid', 'subscription_usd_month': []})

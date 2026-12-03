@@ -1,5 +1,6 @@
 """Opt-in loopback Ollama relay. Only response token counts are stored."""
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -33,6 +34,17 @@ def _url(value):
     return p
 
 
+def loopback_upstream(value):
+    host = _url(value).hostname
+    if host == 'localhost':
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_loopback if addr.version == 4 else str(addr) == '::1'
+    except ValueError:
+        return False
+
+
 def default_upstream():
     raw = os.environ.get('OLLAMA_HOST', '').strip()
     try:
@@ -43,6 +55,10 @@ def default_upstream():
         return f'{p.scheme}://{host}:{p.port or 11434}'
     except ValueError:
         return DEFAULT_UPSTREAM
+
+
+def _points_to_relay(cfg):
+    return _url(cfg['upstream']).port == cfg['port'] and loopback_upstream(cfg['upstream'])
 
 
 def config(values=None, base=None):
@@ -61,6 +77,8 @@ def config(values=None, base=None):
                 result['upstream'] = obj['upstream']
         except ValueError:
             pass
+    if _points_to_relay(result):
+        result['upstream'] = DEFAULT_UPSTREAM
     return result
 
 
@@ -245,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _relay(self):
         self.close_connection = True
+        if 'X-Token-Tracker-Relay' in self.headers:
+            return self.send_error(508)
         if not self._allowed_host():
             return self.send_error(403)
         try:
@@ -256,7 +276,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return self.send_error(408)
         path = self.path.split('?', 1)[0]
-        tracked = self.command == 'POST' and (path in NATIVE or path in OPENAI or path == ANTHROPIC)
+        tracked = (self.command == 'POST' and (path in NATIVE or path in OPENAI or path == ANTHROPIC)
+                   and not self.headers.get('User-Agent', '').lower().startswith(('claude-cli/', 'codex_')))
         model = None
         if tracked:
             try:
@@ -272,10 +293,13 @@ class Handler(BaseHTTPRequestHandler):
 
         upstream = self.server.upstream
         cls = http.client.HTTPSConnection if upstream.scheme == 'https' else http.client.HTTPConnection
-        conn = cls(upstream.hostname, upstream.port, timeout=300)
+        conn = cls(upstream.hostname, upstream.port, timeout=10)
         started = False
         try:
+            conn.connect()
+            conn.sock.settimeout(3600)
             conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
+            conn.putheader('X-Token-Tracker-Relay', '1')
             headers = _headers(self.headers, 'content-length', 'expect')
             for k, v in headers:
                 conn.putheader(k, v)
@@ -327,18 +351,23 @@ class Handler(BaseHTTPRequestHandler):
                     usage = None
         if length is not None and response.length:  # read1 can return EOF on a truncated fixed body
             return
-        if usage:
-            try:
-                row = usage.finish()
-            except _PARSE_ERRORS:
-                row = None
-            if row:
+        try:
+            if chunked:
+                self.wfile.write(b'0\r\n\r\n')
+            self.wfile.flush()
+            if not chunked and length is None:
+                self.connection.shutdown(socket.SHUT_WR)  # EOF delimits an HTTP/1.0 stream
+        finally:
+            if usage:
                 try:
-                    self.server.db.upsert_records([row])
-                except Exception:
-                    logging.getLogger(__name__).exception('Could not store Ollama usage')
-        if chunked:
-            self.wfile.write(b'0\r\n\r\n')
+                    row = usage.finish()
+                except _PARSE_ERRORS:
+                    row = None
+                if row:
+                    try:
+                        self.server.db.upsert_records([row])
+                    except Exception:
+                        logging.getLogger(__name__).exception('Could not store Ollama usage')
 
 
 class RelayServer(ThreadingHTTPServer):
@@ -369,7 +398,7 @@ def start(engine_or_db, cfg):
     global _server
     cfg = config(cfg.get('ollama'))
     with _lock:
-        if not cfg['enabled']:
+        if not cfg['enabled'] or _points_to_relay(cfg):
             _stop()
             return
         upstream = _url(cfg['upstream'])
@@ -395,6 +424,8 @@ def stop():
 
 def status(cfg):
     cfg = config(cfg.get('ollama'))
+    if cfg['enabled'] and _points_to_relay(cfg):
+        cfg['error'] = 'Ollama upstream points to the relay itself'
     with _lock:
         listening = (_server is not None and _server.server_port == cfg['port']
                      and _server.upstream == _url(cfg['upstream']))

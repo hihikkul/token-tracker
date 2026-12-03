@@ -24,7 +24,7 @@ class TaskbarPinTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temp:
                 filename = Path(temp) / 'usage.ico'
                 for remaining in (78, 0):
-                    icon.write_gauge_ico(filename, (remaining, 'codex'))
+                    filename.write_bytes(icon.taskbar_images((remaining, 'codex'), True)[1])
                     Win.set_icon(root, filename)
             for _ in range(3):
                 self.assertTrue(Win.minimize(root))

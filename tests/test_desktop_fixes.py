@@ -210,6 +210,28 @@ class InstanceTests(IsolatedDesktop):
         self.assertTrue(lock.locked)
 
 
+class SnapshotTests(IsolatedDesktop):
+    def test_refresh_does_not_compute_unused_daily_stats(self):
+        from tracker import engine, stats
+        db = DB(':memory:')
+        self.addCleanup(db.conn.close)
+        tracker = engine.Engine(db)
+        with patch.object(engine, 'scan_all', return_value={}), patch.object(engine, 'all_limits', return_value={}), \
+                patch.object(stats, 'today') as today:
+            self.assertNotIn('today', tracker.refresh())
+        today.assert_not_called()
+
+    def test_legacy_widget_and_artifact_settings_are_optional(self):
+        cfg = paths.load_config()
+        self.assertNotIn('artifact_url', cfg)
+        self.assertNotIn('show', cfg['widget'])
+        cfg['artifact_url'] = 'old'
+        cfg['widget']['show'] = ['codex']
+        paths.save_config(cfg)
+        self.assertEqual(paths.load_config()['widget']['show'], ['codex'])
+        self.assertEqual(paths.load_config()['artifact_url'], 'old')
+
+
 class RestartTests(IsolatedDesktop):
     def test_restart_preserves_effective_port(self):
         with patch.object(updater, '_python', return_value='pythonw.exe'), \
@@ -302,7 +324,7 @@ class ProviderWidgetTests(IsolatedDesktop):
             self.assertEqual(list(bar._visible_limits(bar.engine.snapshot['limits'])), [])
             bar._taskbar_status(bar.engine.snapshot['limits'])
         bar.root.title.assert_called_once_with('Token Tracker')
-        self.assertIsNone(bar._five_hour({'windows': []}))
+        self.assertIsNone(bar._most_used_window({'windows': []}))
 
     def test_deepseek_balance_renders_compact_line_not_fake_percent(self):
         lim = {'status': 'ok', 'available': True, 'windows': [],
@@ -314,7 +336,8 @@ class ProviderWidgetTests(IsolatedDesktop):
         bar._ring.assert_not_called()
         bar.root.title.assert_called_with('Token Tracker · DeepSeek $12.30')
         bar.live_icon = True
-        with patch.object(widget.Win, 'ok', False), patch.object(widget.tk, 'PhotoImage'):
+        bar._icon_job = None
+        with patch.object(bar, '_draw_taskbar_icon'):
             bar._taskbar_status(bar.engine.snapshot['limits'])
         self.assertIsNone(bar._icon_key)
 

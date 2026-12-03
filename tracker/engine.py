@@ -3,7 +3,7 @@ import threading
 import time
 import traceback
 
-from . import ollama, paths, pricing, sources, stats
+from . import ollama, paths, pricing, sources
 from .collectors import scan_all
 from .db import DB
 from .limits import all_limits
@@ -17,12 +17,11 @@ class Engine:
             sources.load(self.db)  # providers found in earlier runs are listed from the start
         except Exception:
             pass
-        self.snapshot = {"limits": {}, "today": {}, "updated": 0, "scan": {}}
+        self.snapshot = {"limits": {}, "updated": 0, "scan": {}}
         self.lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
-        self.listeners = []
 
     def refresh(self, force_limits=False):
         with self._refresh_lock:
@@ -41,20 +40,10 @@ class Engine:
             lim = all_limits(self.db, force=force_limits)
         except Exception:
             lim = {}
-        try:
-            today = stats.today(self.db)
-        except Exception:  # e.g. a malformed price someone typed into prices.json
-            today = {}
-            scan = dict(scan, stats_error=traceback.format_exc(limit=2))
-        snap = {"limits": lim, "today": today, "updated": time.time(), "scan": scan,
+        snap = {"limits": lim, "updated": time.time(), "scan": scan,
                 "new_sources": new_sources}
         with self.lock:
             self.snapshot = snap
-        for fn in list(self.listeners):
-            try:
-                fn(snap)
-            except Exception:
-                pass
         return snap
 
     def poke(self):
