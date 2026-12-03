@@ -10,7 +10,6 @@ import ctypes
 import errno
 import hashlib
 import io
-import json
 import os
 import platform
 import plistlib
@@ -30,6 +29,7 @@ from . import paths
 REPO = "hihikkul/token-tracker"
 VERSION_URL = f"https://raw.githubusercontent.com/{REPO}/main/VERSION"
 ZIP_URL = f"https://codeload.github.com/{REPO}/zip/refs/heads/main"
+_RELEASES = f'https://github.com/{REPO}/releases/download'
 UA = {"User-Agent": "token-tracker-updater"}
 
 
@@ -93,29 +93,29 @@ def can_self_update():
             and os.access(app.parent, os.W_OK) and os.access(app, os.W_OK))
 
 
-def mac_asset(version):
-    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', version):
-        raise ValueError('Invalid release version')
-    arch = 'arm64' if platform.machine() == 'arm64' else 'x86_64'
-    name = f'TokenTracker-{version}-mac-{arch}.dmg'
-    req = urllib.request.Request(f'https://api.github.com/repos/{REPO}/releases/tags/v{version}',
-                                 headers={**UA, 'Accept': 'application/vnd.github+json'})
+def _open_release(path):
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:
-            release = json.load(response)
+        return urllib.request.urlopen(urllib.request.Request(f'{_RELEASES}/{path}', headers=UA), timeout=60)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             exc.close()
             raise RuntimeError(_PUBLISHING) from exc
         raise
-    for asset in release.get('assets', []):
-        if asset['name'] == name:
-            # The download is trusted only through GitHub's own SHA-256 record of this asset.
-            digest = asset.get('digest')
-            if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9A-Fa-f]{64}', digest):
-                raise RuntimeError('Release asset has no SHA-256 digest')
-            return asset['browser_download_url'], asset['size'], digest[7:].lower()
-    raise RuntimeError(_PUBLISHING)
+
+
+def mac_asset(version):
+    """(release path, SHA-256) of this Mac's DMG. The checksums are a plain release file because
+    api.github.com answers only 60 requests per hour and network."""
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', version):
+        raise ValueError('Invalid release version')
+    arch = 'arm64' if platform.machine() == 'arm64' else 'x86_64'
+    name = f'TokenTracker-{version}-mac-{arch}.dmg'
+    with _open_release(f'v{version}/SHA256SUMS') as response:
+        sums = response.read(65536).decode('utf-8')
+    match = re.search(rf'(?m)^([0-9a-f]{{64}})  {re.escape(name)}$', sums)
+    if not match:
+        raise RuntimeError(_PUBLISHING)
+    return f'v{version}/{name}', match[1]
 
 
 def mac_apply(expected, on_install=None):
@@ -123,28 +123,23 @@ def mac_apply(expected, on_install=None):
     if target is None or not can_self_update():
         raise RuntimeError('App is not writable')
     log(f'looking up macOS release v{expected}')
-    url, size, digest = mac_asset(expected)
-    if type(size) is not int or not 0 < size <= _MAX_DMG:
-        raise RuntimeError('Invalid DMG size (maximum 300 MB)')
+    path, digest = mac_asset(expected)
     with tempfile.TemporaryDirectory(dir=paths.data_dir()) as tmp:
         dmg = Path(tmp) / 'update.dmg'
         sha = hashlib.sha256()
         received = 0
-        log(f'downloading {size} bytes')
-        req = urllib.request.Request(url, headers=UA)
-        with urllib.request.urlopen(req, timeout=60) as src, dmg.open('xb') as out:
+        log(f'downloading {path}')
+        with _open_release(path) as src, dmg.open('xb') as out:
             while chunk := src.read(1024 * 1024):
                 received += len(chunk)
-                if received > size:
-                    raise RuntimeError('DMG size mismatch')
+                if received > _MAX_DMG:
+                    raise RuntimeError('DMG is larger than 300 MB')
                 out.write(chunk)
                 sha.update(chunk)
-        if received != size:
-            raise RuntimeError('DMG size mismatch')
         if sha.hexdigest() != digest:
             raise RuntimeError('DMG SHA-256 mismatch')
         # The DMGs are not Apple-signed, so a Gatekeeper assessment would always refuse them.
-        # Instead the image must match GitHub's SHA-256 for this release asset (fetched over
+        # Instead the image must match the SHA-256 published with the release (fetched over
         # verified HTTPS), and install_dmg checks the bundle id and version before swapping.
         if on_install:
             on_install()

@@ -85,11 +85,16 @@ jobs:
           VER=$(tr -d '[:space:]' < VERSION)
           test -s "out/TokenTracker-${VER}-mac-arm64.dmg"
           test -s "out/TokenTracker-${VER}-mac-x86_64.dmg"
+      - name: Checksums  # the Mac app reads SHA256SUMS before it updates itself
+        working-directory: out
+        run: sha256sum *.dmg | tee SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          files: out/*.dmg
+          files: |
+            out/*.dmg
+            out/SHA256SUMS
           fail_on_unmatched_files: true
           body: |
             macOS: 내 Mac에 맞는 DMG를 받아 Token Tracker를 Applications로 끌어다 놓으세요.

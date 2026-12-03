@@ -1,7 +1,6 @@
 import errno
 import hashlib
 import io
-import json
 import os
 import plistlib
 import shutil
@@ -56,26 +55,29 @@ class MacTests(unittest.TestCase):
                 with patch.object(updater.sys, 'frozen', False):
                     self.assertIsNone(updater.mac_bundle())
 
-    def test_architecture_exact_name_digest_and_request(self):
-        assets = [{'name': f'TokenTracker-{VERSION}-mac-{arch}.dmg', 'size': 23,
-                   'browser_download_url': f'https://github.com/{arch}', 'digest': digest}
-                  for arch, digest in [('x86_64', 'sha256:' + 'cd' * 32), ('arm64', 'sha256:' + 'Ab' * 32)]]
-        for arch in ('arm64', 'x86_64'):
-            response = io.BytesIO(json.dumps({'assets': assets}).encode())
+    def test_architecture_exact_name_checksum_and_request(self):
+        digests = {'x86_64': 'cd' * 32, 'arm64': 'ab' * 32}
+        sums = ''.join(f'{digest}  TokenTracker-{VERSION}-mac-{arch}.dmg\n' for arch, digest in digests.items())
+        for arch, digest in digests.items():
             with patch.object(updater.platform, 'machine', return_value=arch), \
-                    patch.object(updater.urllib.request, 'urlopen', return_value=response) as fetch:
+                    patch.object(updater.urllib.request, 'urlopen', return_value=io.BytesIO(sums.encode())) as fetch:
                 self.assertEqual(updater.mac_asset(VERSION),
-                                 (f'https://github.com/{arch}', 23, 'ab' * 32 if arch == 'arm64' else 'cd' * 32))
+                                 (f'v{VERSION}/TokenTracker-{VERSION}-mac-{arch}.dmg', digest))
+            fetch.assert_called_once()
             req = fetch.call_args.args[0]
-            self.assertEqual(req.full_url, f'https://api.github.com/repos/{updater.REPO}/releases/tags/v{VERSION}')
-            self.assertEqual(req.get_header('Accept'), 'application/vnd.github+json')
+            self.assertEqual(req.full_url,
+                             f'https://github.com/{updater.REPO}/releases/download/v{VERSION}/SHA256SUMS')
             self.assertTrue(req.get_header('User-agent'))
-            self.assertEqual(fetch.call_args.kwargs['timeout'], 20)
 
-    def test_missing_asset_or_release(self):
-        for response in ({'return_value': io.BytesIO(b'{"assets":[{"name":"unrelated.dmg"}]}')},
-                         {'side_effect': urllib.error.HTTPError(URL, 404, 'Not Found', {}, None)}):
-            with patch.object(updater.urllib.request, 'urlopen', **response), \
+    def test_release_without_a_usable_checksum_is_not_installed(self):
+        name = f'TokenTracker-{VERSION}-mac-arm64.dmg'
+        listings = ['', f'{"ab" * 32}  unrelated.dmg', f'{"zz" * 32}  {name}', f'{"ab" * 16}  {name}',
+                    f'{"ab" * 32}  x{name}', f'{"ab" * 32}  {name}.part', f'{"ab" * 32} {name}']
+        responses = [{'return_value': io.BytesIO(text.encode())} for text in listings]
+        responses.append({'side_effect': urllib.error.HTTPError(URL, 404, 'Not Found', {}, None)})
+        for response in responses:
+            with self.subTest(response=response), patch.object(updater.platform, 'machine', return_value='arm64'), \
+                    patch.object(updater.urllib.request, 'urlopen', **response), \
                     self.assertRaisesRegex(RuntimeError, 'GitHub is still publishing this version'):
                 updater.mac_asset(VERSION)
 
@@ -87,29 +89,24 @@ class MacTests(unittest.TestCase):
     def test_bad_download_never_installs(self):
         install = self.apply_setup()
         assess = self.mock(subprocess, 'run')
-        for size, digest, reason in [(4, None, 'size'), (2, None, 'size'), (3, '0' * 64, 'SHA-256'),
-                                     (updater._MAX_DMG + 1, None, 'size')]:
-            with self.subTest(size=size), patch.object(updater, 'mac_asset', return_value=(URL, size, digest)), \
-                    patch.object(updater.urllib.request, 'urlopen', return_value=io.BytesIO(b'dmg')) as fetch, \
+        good = hashlib.sha256(b'dmg').hexdigest()
+        missing = urllib.error.HTTPError(URL, 404, 'Not Found', {}, None)
+        for digest, limit, response, reason in [('0' * 64, 10, [io.BytesIO(b'dmg')], 'SHA-256'),
+                                                (good, 10, [io.BytesIO(b'dm')], 'SHA-256'),
+                                                (good, 2, [io.BytesIO(b'dmg')], '300 MB'),
+                                                (good, 10, missing, 'still publishing')]:
+            with self.subTest(reason=reason), patch.object(updater, '_MAX_DMG', limit), \
+                    patch.object(updater, 'mac_asset', return_value=('v1/x.dmg', digest)), \
+                    patch.object(updater.urllib.request, 'urlopen', side_effect=response), \
                     self.assertRaisesRegex(RuntimeError, reason):
                 updater.mac_apply(VERSION)
-            if size > updater._MAX_DMG:
-                fetch.assert_not_called()
             self.assertEqual(list(self.data.iterdir()), [])
         assess.assert_not_called()
         install.assert_not_called()
 
-    def test_asset_without_sha256_digest_is_refused(self):
-        asset = {'name': f'TokenTracker-{VERSION}-mac-arm64.dmg', 'size': 23,
-                 'browser_download_url': 'https://github.com/arm64', 'digest': None}
-        with patch.object(updater.platform, 'machine', return_value='arm64'),                 patch.object(updater.urllib.request, 'urlopen',
-                             return_value=io.BytesIO(json.dumps({'assets': [asset]}).encode())):
-            with self.assertRaisesRegex(RuntimeError, 'SHA-256'):
-                updater.mac_asset(VERSION)
-
     def test_verified_download_handoff(self):
         install = self.apply_setup()
-        self.mock(updater, 'mac_asset', return_value=(URL, 3, hashlib.sha256(b'dmg').hexdigest()))
+        self.mock(updater, 'mac_asset', return_value=(f'v{VERSION}/x.dmg', hashlib.sha256(b'dmg').hexdigest()))
         fetch = self.mock(updater.urllib.request, 'urlopen', side_effect=lambda *a, **kw: io.BytesIO(b'dmg'))
         progress = Mock()
         received = []
@@ -117,7 +114,9 @@ class MacTests(unittest.TestCase):
         updater.mac_apply(VERSION, progress)
         self.assertEqual(received, [(b'dmg', self.target, VERSION)])
         progress.assert_called_once_with()
-        self.assertEqual(fetch.call_count, 1)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.args[0].full_url,
+                         f'https://github.com/{updater.REPO}/releases/download/v{VERSION}/x.dmg')
         self.assertEqual(list(self.data.iterdir()), [])
 
     def test_detached_relaunch_keeps_port_out_of_shell_script(self):
