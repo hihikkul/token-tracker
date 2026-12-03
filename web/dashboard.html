@@ -386,6 +386,10 @@ svg text { fill: var(--muted); font-family: var(--mono); font-size: 11px; }
     <h3>표시할 앱</h3><form id="sourceForm" style="display:flex;flex-wrap:wrap;gap:16px;margin:12px 0"></form>
     <p class="note">연결되지 않은 앱은 위젯과 한도 카드에서 숨깁니다.</p>
     <form id="settingsForm">
+      <h3>Codex</h3>
+      <label><input name="codex_account_usage" type="checkbox"> OpenAI가 집계한 계정 전체 사용량 보기</label>
+      <p class="note">설치된 Codex가 로그인한 계정으로 OpenAI에 물어봐요. 6시간에 한 번이고, 로그인 정보는 트래커가 읽거나 저장하지 않아요.</p>
+      <p class="note" id="codex-account-error" role="status" hidden></p>
       <h3>Ollama</h3>
       <label><input name="ollama_enabled" type="checkbox" disabled> 사용량 기록</label>
       <p class="note">앱에서 Ollama 주소를 <code class="mono" id="ollamaUrl">http://127.0.0.1:11435</code>로 바꾸면 사용량이 기록돼요.</p>
@@ -453,6 +457,19 @@ svg text { fill: var(--muted); font-family: var(--mono); font-size: 11px; }
     </div>
   </div>
 
+  <section class="card" id="codex-usage-card" aria-labelledby="codex-usage-title" style="margin-bottom:16px" hidden>
+    <h2 id="codex-usage-title">Codex 사용량 <small>토큰</small></h2>
+    <table style="width:100%;text-align:right">
+      <thead><tr><th scope="col" style="text-align:left">구분</th><th scope="col">7일</th><th scope="col">30일</th></tr></thead>
+      <tbody>
+        <tr><th scope="row" style="text-align:left">Codex (이 PC)</th><td id="codex-local-7"></td><td id="codex-local-30"></td></tr>
+        <tr><th scope="row" style="text-align:left">ChatGPT Work (이 PC)</th><td id="codex-work-7"></td><td id="codex-work-30"></td></tr>
+        <tr id="codex-account-row" hidden><th scope="row" style="text-align:left">OpenAI 집계 · 계정 전체</th><td id="codex-account-7"></td><td id="codex-account-30"></td></tr>
+      </tbody>
+    </table>
+    <p class="note" id="codex-account-day" hidden></p>
+    <p class="note">이 PC 값에는 여러 계정으로 쓴 것이 함께 들어 있어요. 계정 전체는 지금 Codex에 로그인한 계정 하나의 값이에요. 다른 기기와 웹에서 쓴 Work도 들어 있을 수 있고, 날짜 기준이 달라 이 PC 기록과 빼거나 더할 수 없어요. 비용과 랭킹에는 넣지 않아요. 일반 웹챗은 토큰 수를 알 수 없어요.</p>
+  </section>
   <div class="card empty" id="empty-all" hidden>아직 모은 기록이 없어요. Claude Code나 Codex를 한 번 쓰고 나서 오른쪽 위 새로고침을 눌러 주세요.</div>
   <main id="main" style="display:grid;gap:16px">
     <section class="hero" aria-label="전체 사용량">
@@ -541,6 +558,7 @@ svg text { fill: var(--muted); font-family: var(--mono); font-size: 11px; }
 <script src="/d3.v7.min.js"></script>
 <script>
 let DATA = { daily: [], hours: [], prices: {} };
+let hasCodexUsage = false, codexRequest = 0;
 const st = { range: '30', tool: 'all', unit: 'tokens', model: null, project: null, hidden: new Set(), all: false, view: 'main', rp: 'month', rk: 'month', rankTab: null };
 try { const t = localStorage.getItem('tt-theme2'); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
 
@@ -1073,6 +1091,7 @@ function settingsView() {
   form.elements.topmost.checked = widget.topmost !== false;
   form.elements.taskbar.checked = widget.taskbar !== false;
   form.elements.auto_update.checked = SOURCE_SETTINGS.auto_update !== false;
+  form.elements.codex_account_usage.checked = SOURCE_SETTINGS.codex_account_usage === true;
   const ollama = SOURCE_SETTINGS.ollama;
   form.elements.ollama_enabled.disabled = !ollama;
   form.elements.ollama_enabled.checked = !!ollama?.enabled;
@@ -1085,7 +1104,8 @@ $('settingsBtn').onclick = openSettings;
 $('settingsBack').onclick = () => { st.view='main'; writeHash(); render(); scrollTo(0,0); };
 $('settingsForm').onsubmit = async event => {
   event.preventDefault(); const form=event.currentTarget;
-  const body={subscription_plans:{},widget:{},auto_update:form.elements.auto_update.checked};
+  const body={subscription_plans:{},widget:{},auto_update:form.elements.auto_update.checked,
+    codex_account_usage:form.elements.codex_account_usage.checked};
   if (!form.elements.ollama_enabled.disabled) body.ollama={enabled:form.elements.ollama_enabled.checked};
   for (const select of form.querySelectorAll('.subscription-plan')) body.subscription_plans[select.name]=select.value;
   const accountSelects=form.querySelectorAll('.account-plan');
@@ -1100,7 +1120,7 @@ $('settingsForm').onsubmit = async event => {
   try {
     const response=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if (!response.ok) throw new Error((await response.json()).error || '설정을 저장하지 못했습니다');
-    await loadSettings(); await loadRatio(); $('settingsStatus').textContent='저장했습니다. 작업 표시줄·자동 업데이트 변경은 앱을 다시 실행하면 적용됩니다.';
+    await loadSettings(); await Promise.all([loadRatio(), loadCodexUsage()]); $('settingsStatus').textContent='저장했습니다. 작업 표시줄·자동 업데이트 변경은 앱을 다시 실행하면 적용됩니다.';
   } catch(error) { $('settingsStatus').textContent=koMessage(error.message); }
 };
 
@@ -1244,6 +1264,7 @@ function applyView() {
   $('empty-all').hidden = other || !!DATA.daily.length;
   $('limits').hidden = other || !$('limits').children.length;
   $('ratio-card').hidden = other || $('ratio-card').hidden;
+  $('codex-usage-card').hidden = other || !hasCodexUsage;
   const b = $('viewBtn');
   b.lastChild.textContent = other ? '대시보드' : '랭킹';
   if (!rank) $('party').hidden = true;
@@ -1587,6 +1608,32 @@ function confetti() {
 
 // ---------- live data from the local tracker
 const tfmt = d3.timeFormat('%-m/%-d %H:%M');
+async function loadCodexUsage() {
+  const request = ++codexRequest;
+  let local, account;
+  try {
+    const response = await fetch('/api/codex-usage', {cache:'no-store'});
+    if (response.ok) ({local, account} = await response.json());
+  } catch (error) {
+    console.warn('Codex 사용량을 불러오지 못했어요.', error);
+  }
+  if (request !== codexRequest) return;
+  const accountData = account?.enabled && (account.last_day != null || account.lifetime != null);
+  hasCodexUsage = !!(accountData || local?.codex.last30.tokens || local?.work.last30.tokens);
+  $('codex-usage-card').hidden = st.view !== 'main' || !hasCodexUsage;
+  $('codex-account-row').hidden = !accountData;
+  $('codex-account-day').hidden = !accountData || !account.last_day;
+  $('codex-account-day').textContent = accountData && account.last_day ? `계정 집계 기준일: ${account.last_day}` : '';
+  $('codex-account-error').textContent = account?.error || '';
+  $('codex-account-error').hidden = !account?.error;
+  for (const n of [7, 30]) {
+    const period = `last${n}`;
+    for (const [row, value] of [['local', local?.codex[period].tokens], ['work', local?.work[period].tokens],
+                               ['account', account?.[period]]]) {
+      $(`codex-${row}-${n}`).textContent = value == null ? '—' : value.toLocaleString('ko-KR');
+    }
+  }
+}
 async function load(quiet) {
   try {
     const r = await fetch('/api/data', { cache: 'no-store' });
@@ -1604,7 +1651,7 @@ async function load(quiet) {
 $('refreshBtn').onclick = async () => {
   const b = $('refreshBtn'); b.disabled = true; $('status').textContent = '다시 읽는 중…';
   try { await fetch('/api/refresh', { method: 'POST' }); } catch (e) {}
-  await loadSettings(); await Promise.all([load(), loadLimits(), loadRatio()]); if (st.view === 'rank') await loadRanking(); b.disabled = false;
+  await loadSettings(); await Promise.all([load(), loadLimits(), loadRatio(), loadCodexUsage()]); if (st.view === 'rank') await loadRanking(); b.disabled = false;
 };
 $('updateBtn').onclick = async () => {
   const button = $('updateBtn'); button.disabled=true; button.textContent='확인 중…';
@@ -1635,8 +1682,8 @@ $('updateBtn').onclick = async () => {
   finally { button.disabled=false; button.textContent='업데이트 확인'; }
 };
 $('empty-all').textContent='사용량 기록을 읽는 중…';
-loadSettings().then(() => { load(); loadLimits(); loadRatio(); applyView(); if (st.view === 'rank') loadRanking(); });
-setInterval(async () => { if (!document.hidden) { if (st.view !== 'settings') await loadSettings(); load(true); loadLimits(); loadRatio(); if (st.view === 'rank') loadRanking(); } }, 60000);
+loadSettings().then(() => { load(); loadLimits(); loadRatio(); loadCodexUsage(); applyView(); if (st.view === 'rank') loadRanking(); });
+setInterval(async () => { if (!document.hidden) { if (st.view !== 'settings') await loadSettings(); load(true); loadLimits(); loadRatio(); loadCodexUsage(); if (st.view === 'rank') loadRanking(); } }, 60000);
 document.querySelectorAll('.card').forEach((c, i) => { c.classList.add('fade'); c.style.animationDelay = Math.min(i, 8) * 30 + 'ms'; });
 let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(render, 150); });
 </script>

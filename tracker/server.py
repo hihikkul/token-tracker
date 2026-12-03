@@ -5,7 +5,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import export, ollama, paths, pricing, ranking, sources, stats, updater
+from . import codex_usage, export, ollama, paths, pricing, ranking, sources, stats, updater
 from .sources import enabled
 from .limits import all_limits
 from .db import DB
@@ -92,6 +92,7 @@ def make_handler(engine):
                     'source_names': names, 'source_meta': sources.meta(), 'version': updater.local_version(),
                     'widget': {k: cfg.get('widget', {}).get(k) for k in ('font','number_font','opacity','topmost','taskbar')},
                     'auto_update': cfg.get('auto_update', True), 'ollama': ollama.status(cfg),
+                    'codex_account_usage': cfg.get(codex_usage.KEY) is True,
                     'subscription_usd_month': cfg.get('subscription_usd_month', {}),
                     'subscription_plans': cfg.get('subscription_plans', {}),
                     'plan_options': ranking.PLAN_OPTIONS,
@@ -128,6 +129,10 @@ def make_handler(engine):
                 return self._send(200, (paths.APP_DIR / "assets" / "token-tracker.png").read_bytes(), "image/png")
             if u.path == "/api/data":
                 return self._send(200, dashboard_data())
+            if u.path == '/api/codex-usage':
+                opted_in = paths.load_config().get(codex_usage.KEY) is True
+                return self._send(200, {'local': codex_usage.local_split(engine.db, time.time()),
+                                        'account': codex_usage.account_summary(engine.db, opted_in)})
             if u.path == "/api/stats":
                 days = max(1, min(365, int((q.get("days") or ["30"])[0])))
                 src = (q.get("sources") or [""])[0]
@@ -267,12 +272,17 @@ def make_handler(engine):
                         wc['opacity'] = opacity
                     if isinstance(b.get('auto_update'), bool):
                         cfg['auto_update'] = b['auto_update']
+                    codex_enabled = b.get(codex_usage.KEY)
+                    if isinstance(codex_enabled, bool):
+                        cfg[codex_usage.KEY] = codex_enabled
                     if isinstance(relay, dict):
                         cfg['ollama'] = ollama.config(relay, cfg.get('ollama'))
                     if not paths.save_config(cfg):
                         return self._send(500, {'error': '설정을 저장하지 못했습니다. 디스크 공간과 쓰기 권한을 확인하세요.'})
                     if isinstance(relay, dict):
                         engine.configure_ollama(cfg)
+                    if isinstance(codex_enabled, bool):
+                        engine.configure_codex_usage(cfg)
                 engine.poke()
                 ranking._last_sync['t'] = 0
                 return self._send(200, {"ok": True})

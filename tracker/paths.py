@@ -104,6 +104,7 @@ DEFAULT_CONFIG = {
     "port": 8765,
     "scan_interval_sec": 60,
     "limits_interval_sec": 300,
+    "codex_account_usage": False,
     # Legacy monthly overrides. 0 = use the detected plan's list price.
     # Login-detected plans share the prices used by subscription_plans.
     "subscription_usd_month": {"claude": 0, "codex": 0, "gemini": 0},

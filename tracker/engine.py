@@ -3,7 +3,7 @@ import threading
 import time
 import traceback
 
-from . import ollama, paths, pricing, sources
+from . import codex_usage, ollama, paths, pricing, sources
 from .collectors import scan_all
 from .db import DB
 from .limits import all_limits
@@ -22,6 +22,10 @@ class Engine:
         self._refresh_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
+        self._codex_lock = threading.Lock()
+        self._codex_enabled = False
+        self._codex_thread = None
+        self._codex_cancel = None
 
     def refresh(self, force_limits=False):
         with self._refresh_lock:
@@ -54,8 +58,42 @@ class Engine:
             if not self._stop.is_set():
                 ollama.start(self, cfg)
 
+    def configure_codex_usage(self, cfg):
+        with self._codex_lock:
+            self._codex_enabled = cfg.get(codex_usage.KEY) is True and not self._stop.is_set()
+            if self._codex_enabled:
+                self._start_codex_usage()
+            elif self._codex_cancel is not None:
+                self._codex_cancel.set()
+
+    def _start_codex_usage(self):
+        if self._codex_thread is None:
+            self._codex_cancel = threading.Event()
+            self._codex_thread = threading.Thread(target=self._codex_loop, args=(self._codex_cancel,),
+                                                  daemon=True, name="tracker-codex-usage")
+            self._codex_thread.start()
+
+    def _codex_loop(self, cancel):
+        key = codex_usage.KEY + '_attempted_at'
+        try:
+            while not cancel.is_set():
+                now = time.time()
+                last = self.db.get_kv(key)
+                delay = min(codex_usage.INTERVAL, last + codex_usage.INTERVAL - now) if last is not None else 0
+                if delay > 0:
+                    cancel.wait(delay)
+                elif not cancel.is_set():
+                    self.db.set_kv(key, now)
+                    codex_usage.fetch_account(self.db, cancel)
+        finally:
+            with self._codex_lock:
+                self._codex_thread = self._codex_cancel = None
+                if cancel.is_set() and self._codex_enabled and not self._stop.is_set():
+                    self._start_codex_usage()
+
     def start(self):
         self.configure_ollama(self.cfg)
+        self.configure_codex_usage(self.cfg)
         threading.Thread(target=self._loop, daemon=True, name="tracker-loop").start()
 
     def stop(self):
@@ -63,6 +101,12 @@ class Engine:
             self._stop.set()
             ollama.stop()
         self._wake.set()
+        with self._codex_lock:
+            thread = self._codex_thread
+            if thread is not None:
+                self._codex_cancel.set()
+        if thread is not None:
+            thread.join(timeout=3)
 
     def _loop(self):
         price_thread = None

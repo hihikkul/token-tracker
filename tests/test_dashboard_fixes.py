@@ -180,7 +180,7 @@ run('LIMITS={}; limitsView()'); assert.equal(get('limits').hidden,true);
     def test_settings_have_subscription_plans_only_for_builtins(self):
         self.node(r'''
 // Install the fixed controls from the surrounding HTML form.
-for (const name of ['font','number_font','opacity','topmost','taskbar','auto_update','ollama_enabled']) {
+for (const name of ['font','number_font','opacity','topmost','taskbar','auto_update','ollama_enabled','codex_account_usage']) {
   const input = new Node('input'); input.name = name; get('settingsForm').append(input);
 }
 get('settingsForm').append(get('subscriptionPlans'),get('codexAccountPlans'));
@@ -195,6 +195,29 @@ assert.equal(get('ollamaStatus').textContent,'상태: 포트 사용 중');
 assert(get('tool').textContent.includes('Ollama로컬 실행'));
 run('SOURCE_SETTINGS={}; settingsView()'); assert.equal(get('subscriptionPlans').children.length,0);
 assert(get('settingsForm').elements.ollama_enabled.disabled);
+''')
+
+    def test_codex_account_row_is_separate_and_hidden_when_disabled(self):
+        self.node(r'''
+(async () => {
+  const response = {local:null, account:{enabled:true, last_day:'2026-01-31', last7:12, last30:41}};
+  context.fetch = async url => { assert.equal(url, '/api/codex-usage'); return {ok:true, json:async () => response}; };
+  await run('loadCodexUsage()');
+  assert.equal(get('codex-usage-card').hidden, false);
+  assert.equal(get('codex-local-7').textContent, '—');
+  assert.equal(get('codex-account-7').textContent, '12');
+  assert.equal(get('codex-account-30').textContent, '41');
+  response.local = {codex:{last7:{tokens:2},last30:{tokens:3}},work:{last7:{tokens:5},last30:{tokens:7}}};
+  response.account = {enabled:false};
+  await run('loadCodexUsage()');
+  assert.equal(get('codex-usage-card').hidden, false);
+  assert.equal(get('codex-account-row').hidden, true);
+  assert.equal(get('codex-local-7').textContent, '2');
+  assert.equal(get('codex-work-30').textContent, '7');
+  response.local = null;
+  await run('loadCodexUsage()');
+  assert.equal(get('codex-usage-card').hidden, true);
+})().catch(error=>{console.error(error);process.exitCode=1;});
 ''')
 
     def test_mix_uses_peak_rates_and_legacy_price_fallback(self):
