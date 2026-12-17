@@ -102,8 +102,40 @@ RIGHT_CLICK = "<Button-2>" if MAC else "<Button-3>"  # Tk on macOS reports the r
 RELEASES = "https://github.com/hihikkul/token-tracker/releases/latest"
 FONT = "Segoe UI"
 NUM_FONT = "Segoe UI"
-H = 36       # bar height, about a taskbar button
-GAUGE = 26   # ring size in the bar (room for the 5 / W letter inside)
+# bar height (about a taskbar button) and ring size (room for the 5 / W letter inside);
+# Tk on macOS draws one point per pixel, so the Windows sizes look oversized there
+H, GAUGE, GAP = (28, 20, 8) if sys.platform == "darwin" else (36, 26, 12)
+RADIUS, INSET = 10, 3  # macOS rounded panel; the inset keeps the square content inside the corners
+
+
+def mac_panel(win, bg, edge):
+    """Borderless Tk windows are square on macOS: draw a rounded panel on a transparent window.
+    Returns the frame to fill and fit(width, height) to resize the panel; None if Tk can't."""
+    try:
+        win.configure(bg="systemTransparent")
+        win.attributes("-transparent", True)
+    except tk.TclError:
+        win.configure(bg=bg)
+        return None
+    shape = tk.Canvas(win, bg="systemTransparent", highlightthickness=0, bd=0)
+    shape.pack(fill="both", expand=True)
+    inner = tk.Frame(shape, bg=bg)
+    item = shape.create_window(INSET, INSET, window=inner, anchor="nw")
+
+    def fit(width=None, height=None):
+        if width is not None:
+            shape.itemconfigure(item, width=width - 2 * INSET, height=height - 2 * INSET)
+        win.update_idletasks()
+        w = width or inner.winfo_reqwidth() + 2 * INSET
+        h = height or inner.winfo_reqheight() + 2 * INSET
+        shape.configure(width=w, height=h)
+        shape.delete("panel")
+        x0, y0, x1, y1, r = .5, .5, w - .5, h - .5, RADIUS
+        shape.create_polygon(x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1,
+                             x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0, smooth=True,
+                             fill=bg, outline=edge, tags="panel")
+        shape.tag_lower("panel")
+    return shape, inner, fit
 
 
 def pick_fonts(root, wanted, wanted_num):
@@ -349,6 +381,8 @@ class Widget:
             pass
         self.root.overrideredirect(True)
         self.root.configure(bg=C["bg"])
+        panel = mac_panel(self.root, C["bg"], C["edge"]) if MAC else None
+        self._fit = panel[2] if panel else None
         self.root.attributes("-topmost", bool(wc.get("topmost", True)))
         try:
             self.root.attributes("-alpha", float(wc.get("opacity", 0.96)))
@@ -356,10 +390,13 @@ class Widget:
             pass
 
         # 1px edge drawn by the frame on Windows 10; Windows 11 adds its own rounded border
-        self.frame = tk.Frame(self.root, bg=C["bg"], highlightthickness=1, highlightbackground=C["edge"])
-        self.frame.pack(fill="both", expand=True)
+        if panel:
+            self._shape, self.frame = panel[0], panel[1]
+        else:
+            self.frame = tk.Frame(self.root, bg=C["bg"], highlightthickness=1, highlightbackground=C["edge"])
+            self.frame.pack(fill="both", expand=True)
         self.bar = tk.Frame(self.frame, bg=C["bg"], height=H - 2)
-        self.bar.pack(fill="both", expand=True, padx=12)
+        self.bar.pack(fill="both", expand=True, padx=GAP)
         self.status = tk.Label(self.frame, text="", bg=C["bg"], fg=C["muted"], font=(FONT, 9))
         self._rings = {}
         self._last_draw = 0
@@ -382,6 +419,8 @@ class Widget:
             self.root.bind("<Map>", self._on_map)
         self.root.bind("<Enter>", self._hover_in)
         self.root.bind("<Leave>", self._hover_out)
+        if MAC:  # a borderless window gets no reliable Enter/Leave on macOS
+            self.root.after(300, self._poll_hover)
         self.root.after(300, self._tick)
         if self.cfg.get("auto_update", True):
             self.root.after(20_000, self._auto_update)
@@ -710,6 +749,8 @@ class Widget:
         limits = snap.get("limits") or {}
         self._bind_drag(self.bar)
         self._bind_drag(self.frame)
+        if self._fit:
+            self._bind_drag(self._shape)
 
         strut = tk.Frame(self.bar, bg=C["bg"], width=0, height=H - 2)  # holds the bar at taskbar height
         strut.pack(side="left")
@@ -717,8 +758,8 @@ class Widget:
         first = True
         for src, name, lim_src in self._visible_limits(limits):
             if not first:
-                sep = tk.Frame(self.bar, bg=C["edge"], width=1, height=16)
-                sep.pack(side="left", padx=12)
+                sep = tk.Frame(self.bar, bg=C["edge"], width=1, height=H // 2 - 2)
+                sep.pack(side="left", padx=GAP)
                 self._bind_drag(sep)
             first = False
             balance = balance_text(lim_src)
@@ -752,7 +793,7 @@ class Widget:
             letter = window_letter(w) if used is not None else ""
             if letter:
                 gauge.create_text(GAUGE / 2, GAUGE / 2, text=letter, fill=ring_color(src, used),
-                                  font=(NUM_FONT, -10, "bold"))
+                                  font=(NUM_FONT, -8 if MAC else -10, "bold"))
             parts = [gauge,
                      tk.Label(self.bar, text=short_name(src), bg=C["bg"], fg=C["ink2"], font=(FONT, 10)),
                      tk.Label(self.bar, text="—" if used is None else f"{100 - used:.0f}%", bg=C["bg"],
@@ -762,6 +803,8 @@ class Widget:
             parts[2].pack(side="left")
             for p in parts:
                 self._bind_drag(p)
+        if self._fit:
+            self._fit()
         self.root.update_idletasks()
         width = self.root.winfo_reqwidth()
         if self.root.winfo_x() + width > self.root.winfo_screenwidth():
@@ -778,6 +821,16 @@ class Widget:
     def _hover_out(self, e):
         # Enter/Leave fire when moving between child widgets; only hide once the pointer is really out
         self.root.after(60, self._maybe_hide)
+
+    def _poll_hover(self):
+        px, py = self.root.winfo_pointerxy()
+        x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
+        inside = x <= px < x + self.root.winfo_width() and y <= py < y + self.root.winfo_height()
+        if inside:
+            self._hover_in(None)
+        elif self.tip is not None or self._tip_job is not None:
+            self._maybe_hide()
+        self.root.after(150, self._poll_hover)
 
     def _maybe_hide(self):
         px, py = self.root.winfo_pointerxy()
@@ -805,6 +858,7 @@ class Widget:
         t.overrideredirect(True)
         t.attributes("-topmost", True)
         t.configure(bg=C["tip"])
+        self._tip_panel = mac_panel(t, C["tip"], C["edge"]) if MAC else None
         self.tip = t
         t.bind('<Leave>', self._hover_out)
         self._fill_tip()
@@ -812,9 +866,11 @@ class Widget:
 
     def _fill_tip(self):
         t = self.tip
-        for w in t.winfo_children():
+        host = self._tip_panel[1] if self._tip_panel else t
+        for w in host.winfo_children():
             w.destroy()
-        box = tk.Frame(t, bg=C["tip"], highlightthickness=1, highlightbackground=C["edge"])
+        box = tk.Frame(host, bg=C["tip"], highlightthickness=0 if self._tip_panel else 1,
+                       highlightbackground=C["edge"])
         box.pack(fill="both", expand=True)
         canvas = tk.Canvas(box, bg=C['tip'], highlightthickness=0)
         canvas.pack(side='left', fill='both', expand=True)
@@ -901,6 +957,8 @@ class Widget:
         canvas.bind('<MouseWheel>', lambda event: canvas.yview_scroll(-1 if event.delta > 0 else 1, 'units'))
         for child in inner.winfo_children():
             child.bind('<MouseWheel>', lambda event: canvas.yview_scroll(-1 if event.delta > 0 else 1, 'units'))
+        if self._tip_panel:
+            self._tip_panel[2](width, height)
         t.geometry(f"{width}x{height}{x:+d}{y:+d}")
 
     # ------------------------------------------------------- taskbar button
