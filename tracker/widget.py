@@ -357,6 +357,7 @@ class Win:
 
 
 class Widget:
+    _fit = _tip_panel = None  # macOS rounded panels
     def __init__(self, engine, dashboard_url):
         self.engine = engine
         self.url = dashboard_url
