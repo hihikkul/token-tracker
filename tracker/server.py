@@ -1,5 +1,6 @@
 """Local-only HTTP server (127.0.0.1) for the dashboard."""
 import json
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -90,7 +91,8 @@ def make_handler(engine):
                 selected = set(enabled(cfg))
                 return self._send(200, {'sources': {k: k in selected for k in names},
                     'source_names': names, 'source_meta': sources.meta(), 'version': updater.local_version(),
-                    'widget': {k: cfg.get('widget', {}).get(k) for k in ('font','number_font','opacity','topmost','taskbar')},
+                    'widget': {k: cfg.get('widget', {}).get(k) for k in ('font','number_font','opacity','topmost','taskbar','mac_display')},
+                    'platform': sys.platform,
                     'auto_update': cfg.get('auto_update', True), 'ollama': ollama.status(cfg),
                     'codex_account_usage': cfg.get(codex_usage.KEY) is True,
                     'subscription_usd_month': cfg.get('subscription_usd_month', {}),
@@ -267,6 +269,8 @@ def make_handler(engine):
                     for key in ('font', 'number_font'):
                         if isinstance(incoming.get(key), str) and len(incoming[key]) <= 80:
                             wc[key] = incoming[key].strip()
+                    if incoming.get('mac_display') in ('menubar', 'widget', 'both'):
+                        wc['mac_display'] = incoming['mac_display']
                     opacity = incoming.get('opacity')
                     if isinstance(opacity, (int, float)) and not isinstance(opacity, bool) and .2 <= opacity <= 1:
                         wc['opacity'] = opacity

@@ -110,6 +110,7 @@ DEFAULT_CONFIG = {
     "subscription_usd_month": {"claude": 0, "codex": 0, "gemini": 0},
     "subscription_plans": {},  # auto-detect until the user chooses a plan
     "widget": {"x": None, "y": None, "opacity": 0.96, "topmost": True,
+               "mac_display": "menubar",  # macOS: menubar, widget or both
                "taskbar": True,  # taskbar button whose icon shows the lowest remaining %
                "font": "", "number_font": ""},  # "" = Segoe UI Variable (Segoe UI on Windows 10)
     # group ranking (쌀숭이 랭킹); filled in from the dashboard's ranking page

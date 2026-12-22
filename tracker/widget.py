@@ -162,6 +162,14 @@ def until(ts):
     return f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{max(m, 1)}m"
 
 
+def reset_ko(ts):
+    if not ts:
+        return ""
+    m = max(1, int(ts - time.time()) // 60)
+    d, h = m // 1440, m // 60 % 24
+    return (f"{d}일 {h}시간" if d else f"{h}시간 {m % 60}분" if h else f"{m}분") + " 후 초기화"
+
+
 def reset_in(ts):
     t = time.localtime(ts)
     if ts - time.time() >= 86400:
@@ -358,6 +366,10 @@ class Win:
 
 class Widget:
     _fit = _tip_panel = None  # macOS rounded panels
+    _menu_bar = None
+    _hidden = False
+    _note_text = ""
+
     def __init__(self, engine, dashboard_url):
         self.engine = engine
         self.url = dashboard_url
@@ -413,6 +425,11 @@ class Widget:
             w.bind(RIGHT_CLICK, self._popup)
         self._draw()
         self._place(wc)
+        if MAC:
+            self.root.createcommand("::tk::mac::ReopenApplication", self.open_dashboard)  # Dock icon click
+            self._mac_display(wc.get("mac_display"))
+            self.root.after(10_000, self._check_menu_bar)
+            self.root.after(100, self._menu_clicks)
         Win.round_corners(self.root, C["edge"])
         if self.taskbar:
             Win.show_in_taskbar(self.root)
@@ -425,6 +442,95 @@ class Widget:
         self.root.after(300, self._tick)
         if self.cfg.get("auto_update", True):
             self.root.after(20_000, self._auto_update)
+
+    # ------------------------------------------------------------ macOS menu bar
+    def _mac_display(self, mode):
+        """'menubar' (default), 'widget' or 'both'. Without a menu bar item the widget always shows."""
+        if mode == "widget":
+            if self._menu_bar is not None:
+                self._menu_bar.remove()
+                self._menu_bar = None
+        elif self._menu_bar is None:
+            try:
+                from .mac_menu import MenuBar
+                self._menu_bar = MenuBar()
+            except ImportError as e:
+                updater.log(f"menu bar unavailable, showing the widget: {e}")
+        self._show_widget(self._menu_bar is None or mode == "both")
+        self._update_menu_bar()
+
+    def _show_widget(self, show):
+        self._hidden = not show
+        if self._hidden:
+            self._hide_tip()
+            self.root.withdraw()
+        elif self.root.state() == "withdrawn":
+            self.root.deiconify()
+
+    def _check_menu_bar(self):
+        """Never leave the user with neither: show the widget while the menu bar has no place for us."""
+        if self._menu_bar is not None and self.cfg.get("widget", {}).get("mac_display") != "both":
+            placed = self._menu_bar.placed()
+            if placed != self._hidden:
+                updater.log("menu bar item placed" if placed else "no place in the menu bar, showing the widget")
+                self._show_widget(not placed)
+        self.root.after(60_000, self._check_menu_bar)
+
+    def _menu_clicks(self):
+        actions = {"dashboard": self.open_dashboard, "refresh": self.refresh, "signin": self.sign_in_claude,
+                   "settings": self.open_settings, "update": lambda: self._update(manual=True),
+                   "download": lambda: webbrowser.open(RELEASES), "quit": self.quit}
+        while self._menu_bar is not None and self._menu_bar.clicks:
+            key = self._menu_bar.clicks.popleft()
+            actions[key]()
+            if key == "quit":
+                return
+        self.root.after(100, self._menu_clicks)
+
+    def _menu_bar_data(self, limits):
+        entries, sections, spoken = [], [], []
+        signin = False
+        for src, name, lim in self._visible_limits(limits):
+            balance = balance_text(lim)
+            if balance and not self._accounts(lim):
+                entries.append((None, source_color(src), f"{short_name(src)} {balance}"))
+                spoken.append(f"{short_name(src)} {balance}")
+                sections.append(dict(name=name, color=source_color(src), plan=None, rows=[], notes=[f"잔액 {balance}"]))
+                continue
+            signin = signin or needs_signin(src, lim)
+            if needs_signin(src, lim) and not connected(lim):
+                entries.append((0, source_color(src), "로그인"))
+                spoken.append(f"{short_name(src)} 로그인 필요")
+                sections.append(dict(name=name, color=source_color(src), plan=None, rows=[],
+                                     notes=["로그인이 끝났어요. 다시 로그인해 주세요."]))
+                continue
+            w = self._most_used_window(lim)
+            if w:
+                left = max(0, 100 - float(w["used_percent"]))
+                entries.append((left / 100, "critical" if left <= 10 else source_color(src), f"{left:.0f}%"))
+                spoken.append(f"{short_name(src)} {left:.0f}% 남음")
+            for plan, wins, _ in self._accounts(lim) or [(None, [], None)]:
+                rows = []
+                for w in self._tip_windows(src, wins):
+                    left = max(0, 100 - float(w["used_percent"]))
+                    rows.append(dict(label="가장 적게 남은 한도" if w["label"] == "Lowest remaining" else w["label"],
+                                     note=reset_ko(w.get("resets_at")), left=left,
+                                     color="critical" if left <= 10 else source_color(src), pace=pace_left(w)))
+                sections.append(dict(name=name, color=source_color(src), plan=plan, rows=rows,
+                                     notes=[] if rows else ["아직 데이터가 없어요"]))
+            if lim.get("status") in ("rate_limited", "offline", "auth", "expired", "relogin", "error"):
+                sections[-1]["notes"].append("새 값을 받지 못해 마지막 값을 보여 줘요")
+        actions = [("signin", "Claude 로그인…")] if signin else []
+        actions += [("dashboard", "대시보드 열기"), ("refresh", "새로고침"), ("settings", "설정")]
+        offered = getattr(self, "_offered", None)
+        actions.append(("download", f"v{offered} 내려받기") if offered else ("update", "업데이트 확인"))
+        actions.append(("quit", "종료"))
+        actions.append((None, self._note_text or f"token-tracker v{updater.local_version()}"))
+        return entries or [(0, C["muted"], "—")], sections, actions, "Token Tracker · " + " · ".join(spoken)
+
+    def _update_menu_bar(self):
+        if self._menu_bar is not None:
+            self._menu_bar.update(*self._menu_bar_data(self.engine.snapshot.get("limits") or {}))
 
     def _place(self, wc):
         self.root.update_idletasks()
@@ -451,7 +557,7 @@ class Widget:
         m.add_checkbutton(label="Always on Top", variable=self._top, command=self.toggle_topmost,
                           selectcolor=C["ink"])
         m.add_separator()
-        m.add_command(label="Settings", command=lambda: webbrowser.open(self.url.rstrip('/') + '/#v=settings'))
+        m.add_command(label="Settings", command=self.open_settings)
         m.add_command(label="Quit", command=self.quit)
         m.add_separator()
         m.add_command(label=f"token-tracker v{updater.local_version()}", state="disabled")
@@ -486,6 +592,9 @@ class Widget:
     # --------------------------------------------------------------- actions
     def open_dashboard(self):
         webbrowser.open(self.url)
+
+    def open_settings(self):
+        webbrowser.open(self.url.rstrip('/') + '/#v=settings')
 
     def sign_in_claude(self):
         """Open a terminal running `claude auth login`; pick the new login up once it is saved."""
@@ -549,6 +658,8 @@ class Widget:
 
     def _note(self, text, ms=6000):
         """Short status text at the end of the bar ('Refreshing…', update results)."""
+        self._note_text = text
+        self._update_menu_bar()
         if text:
             self.status.configure(text=text)
             self.status.pack(side="right", padx=(0, 12), before=self.bar) if not self.status.winfo_ismapped() else None
@@ -644,6 +755,8 @@ class Widget:
     def quit(self):
         self.engine.stop()
         self._icon_pool.shutdown(wait=False)
+        if self._menu_bar is not None:
+            self._menu_bar.remove()
         self.root.destroy()
 
     # ------------------------------------------------------------------ data
@@ -723,6 +836,8 @@ class Widget:
             self.root.attributes('-alpha', float(new.get('opacity', .96)))
             self._last_draw = -1
         self.cfg = cfg
+        if MAC and old.get("mac_display") != new.get("mac_display"):
+            self._mac_display(new.get("mac_display"))
         selected = tuple(enabled(cfg))
         if selected != self._source_selection:
             self._source_selection = selected
@@ -811,6 +926,7 @@ class Widget:
         if self.root.winfo_x() + width > self.root.winfo_screenwidth():
             self.root.geometry(f'+{max(0, self.root.winfo_screenwidth() - width)}+{self.root.winfo_y()}')
         self._taskbar_status(limits)
+        self._update_menu_bar()
         if self.tip is not None:
             self._fill_tip()
 
@@ -824,6 +940,9 @@ class Widget:
         self.root.after(60, self._maybe_hide)
 
     def _poll_hover(self):
+        if self._hidden:
+            self.root.after(500, self._poll_hover)
+            return
         px, py = self.root.winfo_pointerxy()
         x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
         inside = x <= px < x + self.root.winfo_width() and y <= py < y + self.root.winfo_height()

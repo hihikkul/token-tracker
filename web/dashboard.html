@@ -405,6 +405,7 @@ svg text { fill: var(--muted); font-family: var(--mono); font-size: 11px; }
       </div>
       <p class="note">설치된 글꼴 이름을 입력하세요. 글꼴·불투명도·항상 위 표시는 바로 적용됩니다.</p>
       <div style="display:flex;flex-wrap:wrap;gap:20px;margin:20px 0">
+        <label id="macDisplay" hidden>Mac에서 표시할 곳 <select name="mac_display"><option value="menubar">메뉴 바</option><option value="widget">떠 있는 위젯</option><option value="both">둘 다</option></select></label>
         <label><input name="topmost" type="checkbox"> 항상 위에 표시</label>
         <label><input name="taskbar" type="checkbox"> 작업 표시줄에 표시</label>
         <label><input name="auto_update" type="checkbox"> 자동 업데이트</label>
@@ -1088,6 +1089,8 @@ function settingsView() {
   }
   for (const key of ['font','number_font']) form.elements[key].value = widget[key] || '';
   form.elements.opacity.value = Math.round((widget.opacity || .96) * 100);
+  $('macDisplay').hidden = SOURCE_SETTINGS.platform !== 'darwin';
+  if (form.elements.mac_display) form.elements.mac_display.value = widget.mac_display || 'menubar';
   form.elements.topmost.checked = widget.topmost !== false;
   form.elements.taskbar.checked = widget.taskbar !== false;
   form.elements.auto_update.checked = SOURCE_SETTINGS.auto_update !== false;
@@ -1114,6 +1117,7 @@ $('settingsForm').onsubmit = async event => {
     for (const select of accountSelects) body.account_plans.codex[select.dataset.key]=select.value;
   }
   for (const key of ['font','number_font']) body.widget[key]=form.elements[key].value;
+  if (SOURCE_SETTINGS.platform === 'darwin') body.widget.mac_display=form.elements.mac_display.value;
   for (const key of ['topmost','taskbar']) body.widget[key]=form.elements[key].checked;
   body.widget.opacity=Number(form.elements.opacity.value)/100;
   $('settingsStatus').textContent='저장 중…';
