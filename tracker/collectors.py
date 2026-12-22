@@ -8,6 +8,7 @@ Antigravity : ~/.gemini/antigravity*/brain/*/...    (best effort; current builds
 JSONL files are append-only, so they are read incrementally from the last offset.
 """
 import hashlib
+import io
 import json
 import math
 import os
@@ -119,6 +120,53 @@ def read_new_lines(db, path, force=False):
         new_state["_lines"] = nlines
         new_state["_fingerprint"] = _file_fingerprint(path, new_offset)
         db.set_file(path, st.st_mtime, st.st_size, new_offset, new_state)
+
+    result.update(lines=lines(), commit=commit)
+    return result
+
+
+def _zstd():
+    """(open function, decoding error), or None: Python 3.14+ has zstd, older ones need `zstandard`."""
+    try:
+        from compression import zstd
+        return (lambda path: zstd.open(path, "rb")), zstd.ZstdError
+    except ImportError:
+        pass
+    try:
+        import zstandard
+    except ImportError:
+        return None
+    return (lambda path: io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(
+        open(path, "rb"), read_across_frames=True), 1 << 20)), zstandard.ZstdError
+
+
+_CODEX_MARKS = (b'"token_count"', b'"session_meta"', b'"turn_context"')
+
+
+def read_compressed(db, path, codec):
+    """Like read_new_lines for a finished .jsonl.zst: read once, again only if the file changes.
+    Only lines the Codex scan can use are parsed; these archives unpack to gigabytes."""
+    st = path.stat()
+    rec = db.get_file(path)
+    if rec and rec["size"] == st.st_size and rec["mtime"] == st.st_mtime:
+        return None
+    result = {"state": {}, "skipped": 0}
+
+    def commit(_state=None):
+        db.set_file(path, st.st_mtime, st.st_size, st.st_size)
+
+    def lines():
+        try:
+            with codec[0](path) as f:
+                for lineno, raw in enumerate(f):
+                    if any(mark in raw for mark in _CODEX_MARKS):
+                        try:
+                            yield lineno, json.loads(raw)
+                        except (ValueError, UnicodeError):
+                            result["skipped"] += 1
+        except (codec[1], EOFError) as error:
+            commit()  # damaged: do not unpack it again every minute
+            raise ValueError("damaged archive") from error
 
     result.update(lines=lines(), commit=commit)
     return result
@@ -561,6 +609,14 @@ def _codex_history(db, sid):
     return history
 
 
+PACKED_SECONDS = 20
+
+
+def _packed_sessions():
+    files = [p for d in paths.codex_session_dirs() for p in d.rglob("*.jsonl.zst")]
+    return sorted(files, key=lambda p: p.name, reverse=True)
+
+
 def scan_codex(db, report):
     """Delta each file's counter independently; deduplicate UIDs across copies and resets."""
     n_files = n_rows = skipped = 0
@@ -573,11 +629,21 @@ def scan_codex(db, report):
     plans = db.get_kv("codex_plan_by_account") or {}
     live = ripple.chatgpt_snapshots()
     histories = {}
-    for d in paths.codex_session_dirs():
-        for path in d.rglob("*.jsonl"):
+    codec, waiting, deadline = _zstd(), 0, None
+    for d in (*paths.codex_session_dirs(), None):
+        # Codex packs old sessions into .jsonl.zst. They come last, newest first, a slice per scan.
+        for path in d.rglob("*.jsonl") if d else _packed_sessions():
+            archived = path.suffix == ".zst"
             n_files += 1
             try:
-                res = read_new_lines(db, path, force=backfill or repair_deltas)
+                if archived:
+                    deadline = deadline or time.monotonic() + PACKED_SECONDS
+                    res = read_compressed(db, path, codec) if codec else None
+                    if codec is None or (res and time.monotonic() > deadline):
+                        waiting += 1
+                        continue
+                else:
+                    res = read_new_lines(db, path, force=backfill or repair_deltas)
                 if res is None:
                     continue
                 state = dict(res["state"])
@@ -619,7 +685,7 @@ def scan_codex(db, report):
                             if snap.get('plan'):
                                 conflict = snap['plan'] != identity_plan
                             served = _quota_owner(snap, live) or served
-                            learn = _keep_limits(accounts, snap, served or (None if conflict else acct), plans, learn)
+                            learn = _keep_limits({} if archived else accounts, snap, served or (None if conflict else acct), dict(plans) if archived else plans, learn)
                             if acct and snap.get('account') and snap['account'] != acct:
                                 conflict = True
                         info = p.get("info") or {}
@@ -650,6 +716,8 @@ def scan_codex(db, report):
                         delta = {k: cur[k] - prev.get(k, 0) for k in cur}
                         base = prev.get('total_tokens', 0)
                         prev = cur
+                        if archived and known:
+                            continue  # counted while it was a plain log; keep that record as it is
                         if delta["total_tokens"] <= 0 and not known:
                             continue
                         cached = max(0, delta["cached_input_tokens"])
@@ -688,6 +756,7 @@ def scan_codex(db, report):
     db.set_kv('codex_record_accounts_version', 2)
     _assign_accounts_from_router(db)
     report["codex"] = {"files": n_files, "new_records": n_rows, "accounts": len(accounts), "skipped": skipped,
+                       "packed_waiting": waiting, "packed_support": codec is not None,
                        "dirs": [str(p) for p in paths.codex_session_dirs(existing_only=False)]}
 
 

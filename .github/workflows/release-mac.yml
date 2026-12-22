@@ -45,7 +45,7 @@ jobs:
 
       - name: Build app
         run: |
-          pip install pyinstaller==6.11.1 pyobjc-framework-Cocoa==11.0
+          pip install pyinstaller==6.11.1 pyobjc-framework-Cocoa==11.0 zstandard==0.23.0
           pyinstaller --noconfirm --windowed --name "Token Tracker" \
             --icon build/token-tracker.icns \
             --osx-bundle-identifier io.github.hihikkul.tokentracker \

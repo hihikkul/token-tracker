@@ -181,6 +181,7 @@ Ollama 서버가 다른 주소에서 실행 중이면 트래커를 시작할 때
 
 - ClaudeRipple 같은 프록시로 Claude Code 안에서 GPT·Gemini·DeepSeek 등이 답한 대화는 로그에 남은 실제 모델 이름을 보고 나눠 세요. GPT(ChatGPT 구독)는 **Codex**, Gemini는 **Gemini**, 그 밖의 AI는 각자 이름(예: **DeepSeek**)으로 집계되고 Claude 사용량에는 들어가지 않아요. `openai/…`, `google/…`처럼 라우터·API 키로 쓴 이름은 구독이 아니라 종량제로 따로 세요.
 - Claude Code를 DeepSeek 주소(`ANTHROPIC_BASE_URL`)에 연결해 `claude-…` 모델 이름 그대로 쓰면 로그에 Claude 이름이 남아요. 이때는 설정된 주소와 응답 모양을 보고 DeepSeek로 분류하고, DeepSeek 규칙대로 opus는 `deepseek-v4-pro`, 나머지는 `deepseek-flash` 가격으로 계산해요.
+- Codex가 오래된 대화를 압축한 파일(`.jsonl.zst`)도 읽어요. 처음에는 양이 많아서 1분마다 조금씩, 최근 것부터 채워요. Mac 앱과 Python 3.14 이상은 바로 되고, 그보다 낮은 Python으로 실행하면 `pip install zstandard`가 필요해요.
 - Codex CLI를 DeepSeek·Ollama 같은 다른 제공사에 연결해 쓴 기록도 Codex 구독이 아니라 그 AI로 집계해요.
 - claude.ai 웹·앱 대화는 PC에 토큰 기록이 남지 않아서 집계되지 않아요.
 - 웹 항목은 선택할 수 있지만 Codex/Gemini CLI 기록을 웹 사용량으로 대신 표시하지 않아요. Antigravity가 토큰 기록을 제공하지 않는 버전이면 한도만 표시돼요. Gemini CLI는 먼저 CLI에서 로그인하고, Antigravity는 앱을 실행해주세요.
