@@ -131,6 +131,25 @@ def make_handler(engine):
                 return self._send(200, (paths.APP_DIR / "assets" / "token-tracker.png").read_bytes(), "image/png")
             if u.path == "/api/data":
                 return self._send(200, dashboard_data())
+            if u.path == '/api/sessions':
+                try:
+                    if len(u.query) > 8192:
+                        raise ValueError
+                    filters = parse_qs(u.query, keep_blank_values=True, strict_parsing=True, errors='strict', max_num_fields=4)
+                    if any(k not in ('range', 'source', 'model', 'project') or len(v) != 1 or
+                           not v[0] or len(v[0]) > 512 or any(ord(c) < 32 for c in v[0])
+                           for k, v in filters.items()):
+                        raise ValueError
+                    period = filters.get('range', ['30'])[0]
+                    source = filters.get('source', ['all'])[0]
+                    if period not in ('7', '30', '90', 'all') or (source != 'all' and source not in sources.names()):
+                        raise ValueError
+                except ValueError:
+                    return self._send(400, {'error': 'invalid session filters'})
+                selected = [s for s in enabled() if source in ('all', s)]
+                return self._send(200, stats.recent_sessions(
+                    engine.db, int(period) if period != 'all' else None, selected,
+                    filters.get('model', [None])[0], filters.get('project', [None])[0]))
             if u.path == '/api/codex-usage':
                 opted_in = paths.load_config().get(codex_usage.KEY) is True
                 return self._send(200, {'local': codex_usage.local_split(engine.db, time.time()),

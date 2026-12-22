@@ -22,6 +22,15 @@ CREATE TABLE IF NOT EXISTS records (
 CREATE INDEX IF NOT EXISTS idx_records_ts ON records(ts);
 CREATE INDEX IF NOT EXISTS idx_records_src_ts ON records(source, ts);
 CREATE INDEX IF NOT EXISTS idx_records_session ON records(session);
+CREATE TABLE IF NOT EXISTS turns (
+    uid TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    session TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    output INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turns_session_source ON turns(session, source);
 CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY,
     mtime REAL,
@@ -96,6 +105,18 @@ class DB:
                 self.conn.rollback()
                 raise
         return len(rows)
+
+    def upsert_turns(self, rows):
+        if not rows:
+            return
+        with _lock, self.conn:
+            self.conn.executemany("""
+                INSERT INTO turns(uid, source, session, ts, output, duration_ms)
+                VALUES(?, ?, ?, ?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET ts = max(ts, excluded.ts),
+                    output = max(output, excluded.output), duration_ms = max(duration_ms, excluded.duration_ms)
+                WHERE excluded.uid GLOB 'c:*'
+            """, rows)
 
     # -------------------------------------------------------------- files
     def get_file(self, path):

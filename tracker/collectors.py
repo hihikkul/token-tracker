@@ -80,11 +80,12 @@ def _file_fingerprint(path, offset):
             "first": hashlib.sha256(first).hexdigest(), "tail": hashlib.sha256(tail).hexdigest()}
 
 
-def read_new_lines(db, path, force=False):
+def read_new_lines(db, path, force=False, *, key=None, marks=(), deadline=None):
     """Stream complete JSON lines, resuming only when the saved file still matches.
     The caller consumes lines before committing its parser state; incomplete tails wait."""
     st = path.stat()
-    rec = db.get_file(path)
+    key = path if key is None else key
+    rec = db.get_file(key)
     offset, state = 0, {}
     if rec and not force and st.st_size >= rec["offset"]:
         fingerprint = _file_fingerprint(path, rec["offset"])
@@ -93,20 +94,23 @@ def read_new_lines(db, path, force=False):
                 return None
             offset, state = rec["offset"], rec["state"]
     new_offset, nlines = offset, state.get("_lines", 0)
-    result = {"state": state, "skipped": 0}
+    result = {"state": state, "skipped": 0, "paused": False}
 
     def lines():
         nonlocal new_offset, nlines
         with open(path, "rb") as f:
             f.seek(offset)
             while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    result["paused"] = True
+                    break
                 raw = f.readline()
                 if not raw.endswith(b"\n"):
                     break
                 lineno = nlines
                 nlines += 1
                 new_offset = f.tell()
-                if not raw.strip():
+                if (marks and not any(mark in raw for mark in marks)) or not raw.strip():
                     continue
                 try:
                     obj = json.loads(raw)
@@ -119,7 +123,7 @@ def read_new_lines(db, path, force=False):
         new_state = dict(new_state or {})
         new_state["_lines"] = nlines
         new_state["_fingerprint"] = _file_fingerprint(path, new_offset)
-        db.set_file(path, st.st_mtime, st.st_size, new_offset, new_state)
+        db.set_file(key, st.st_mtime, -1 if result["paused"] else st.st_size, new_offset, new_state)
 
     result.update(lines=lines(), commit=commit)
     return result
@@ -140,26 +144,28 @@ def _zstd():
         open(path, "rb"), read_across_frames=True), 1 << 20)), zstandard.ZstdError
 
 
-_CODEX_MARKS = (b'"token_count"', b'"session_meta"', b'"turn_context"')
+_CODEX_USAGE_MARKS = (b'"token_count"', b'"session_meta"', b'"turn_context"')
+_CODEX_MARKS = _CODEX_USAGE_MARKS[1:] + (b'"token_usage_record"', b'"task_complete"', b'"turn_aborted"')
 
 
-def read_compressed(db, path, codec):
+def read_compressed(db, path, codec, *, key=None, marks=_CODEX_USAGE_MARKS):
     """Like read_new_lines for a finished .jsonl.zst: read once, again only if the file changes.
     Only lines the Codex scan can use are parsed; these archives unpack to gigabytes."""
     st = path.stat()
-    rec = db.get_file(path)
+    key = path if key is None else key
+    rec = db.get_file(key)
     if rec and rec["size"] == st.st_size and rec["mtime"] == st.st_mtime:
         return None
     result = {"state": {}, "skipped": 0}
 
     def commit(_state=None):
-        db.set_file(path, st.st_mtime, st.st_size, st.st_size)
+        db.set_file(key, st.st_mtime, st.st_size, st.st_size)
 
     def lines():
         try:
             with codec[0](path) as f:
                 for lineno, raw in enumerate(f):
-                    if any(mark in raw for mark in _CODEX_MARKS):
+                    if any(mark in raw for mark in marks):
                         try:
                             yield lineno, json.loads(raw)
                         except (ValueError, UnicodeError):
@@ -982,9 +988,145 @@ def scan_gemini(db, report):
                         "skipped_large": skipped_large, "dirs": [str(root), *paths.load_config().get('extra_paths', {}).get('gemini', [])]}
 
 
+# ================================================================= Session timing
+TIMING_SECONDS = 2
+_TIMING_KEY = 'timing-v1:'
+_CLAUDE_TIMING_MARKS = (b'"api-request"', b'"assistant"')
+_CODEX_COUNTS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
+                 'output_tokens', 'reasoning_output_tokens', 'total_tokens')
+
+
+def _timestamp_ms(value):
+    if isinstance(value, str) and not value.isdigit():
+        dt = datetime.fromisoformat(value.removesuffix('Z') + ('+00:00' if value.endswith('Z') else ''))
+        return round((dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp() * 1000)
+    number = float(value)
+    return round(number if number > 1e11 else number * 1000)
+
+
+def _claude_timing(o, state, path, deepseek):
+    kind = o.get('type')
+    requests = state.setdefault('requests', {})
+    if kind == 'api-request' and (ref := _text(o.get('id'))):
+        requests[ref] = _timestamp_ms(o.get('timestamp'))
+        if len(requests) > 128:
+            del requests[next(iter(requests))]
+    if kind != 'assistant' or (start := requests.get(_text(o.get('requestRef')))) is None:
+        return
+    msg = o.get('message') or {}
+    mid, model, usage = _text(msg.get('id')), _text(msg.get('model')), msg.get('usage')
+    if not mid or not model or model == '<synthetic>' or not isinstance(usage, dict):
+        return
+    end = _timestamp_ms(o.get('timestamp'))
+    source, _ = _claude_turn_model(model, o, usage, deepseek)
+    if end > start and not _is_usage_placeholder(source, usage):
+        return (f"c:{mid}:{_text(o.get('requestId'))}", source, _text(o.get('sessionId')) or path.stem,
+                end // 1000, _tokens(usage.get('output_tokens')), end - start)
+
+
+def _codex_timing(o, state, path):
+    kind, p = o.get('type'), o.get('payload') or o
+    if kind in ('session_meta', 'turn_context'):
+        if kind == 'session_meta':
+            sid = _text(p.get('id') or p.get('session_id'))
+            if sid:
+                state['sid'] = sid
+        for key in ('model', 'model_provider'):
+            if value := _text(p.get(key)):
+                state[key] = value
+        return
+    kind = p.get('type') or kind
+    if kind not in ('token_usage_record', 'task_complete', 'turn_aborted') or not (tid := _text(p.get('turn_id'))):
+        return
+    pending = state.setdefault('pending', {})
+    if kind == 'token_usage_record':
+        rid, u = _text(p.get('response_id')), p.get('usage')
+        if not rid or not isinstance(u, dict) or 'output_tokens' not in u:
+            return
+        counts = [_tokens(u.get(k)) for k in _CODEX_COUNTS]
+        turn = pending.setdefault(tid, {'responses': {}})
+        if len(pending) > 8:
+            del pending[next(iter(pending))]
+        responses = turn['responses']
+        if rid in responses:
+            return
+        # Keep metadata only; a pathological turn must not bloat the saved cursor.
+        if len(responses) >= 512:
+            turn['overflow'] = True
+            return
+        responses[rid] = counts
+        turn['source'] = codex_log_source(state.get('model'), state.get('model_provider'))
+        if expected := p.get('turn_token_usage'):
+            turn['expected'] = {k: _tokens(expected[k]) for k in _CODEX_COUNTS if k in expected}
+        return
+    turn = pending.pop(tid, None)
+    if kind != 'task_complete' or not turn or turn.get('overflow'):
+        return
+    duration = _tokens(p.get('duration_ms'))
+    ts = parse_ts(o.get('timestamp') or p.get('completed_at'))
+    summed = dict(zip(_CODEX_COUNTS, map(sum, zip(*turn['responses'].values()))))
+    expected = p.get('turn_token_usage') or turn.get('expected', {})
+    if duration and ts is not None and all(summed[k] == _tokens(expected[k]) for k in summed if k in expected):
+        match = _UUID.search(path.name)
+        sid = state.get('sid') or (match[0] if match else path.name.split('.jsonl')[0])
+        return (f'x:{tid}', turn['source'], sid, ts, summed['output_tokens'], duration)
+
+
+def scan_session_timing(db, report):
+    """Fill the timing table, then follow appends. Independent cursors never replay billing."""
+    codec = _zstd()
+    known = {r['path']: (r['mtime'], r['size']) for r in db.query(
+        "SELECT path, mtime, size FROM files WHERE path >= ? AND path < ?",
+        (_TIMING_KEY, _TIMING_KEY + '\uffff'))}
+    files = []
+    groups = [(p, 'claude') for p in paths.claude_project_dirs()]
+    groups += [(p, 'codex') for p in paths.codex_session_dirs()]
+    for root, kind in groups:
+        patterns = ('*.jsonl', '*.jsonl.zst') if kind == 'codex' and codec else ('*.jsonl',)
+        for pattern in patterns:
+            for path in root.rglob(pattern):
+                key = _TIMING_KEY + str(path)
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                if known.get(key) != (st.st_mtime, st.st_size):
+                    files.append((st.st_mtime, path, kind, key))
+    deadline = time.monotonic() + TIMING_SECONDS
+    deepseek = _deepseek_configured() if files else False
+    read = skipped = 0
+    for _, path, kind, key in sorted(files, reverse=True):
+        if time.monotonic() >= deadline:
+            break
+        try:
+            marks = _CODEX_MARKS if kind == 'codex' else _CLAUDE_TIMING_MARKS
+            # Packed files are immutable; budget between archives, like the usage scanner.
+            res = (read_compressed(db, path, codec, key=key, marks=marks) if path.suffix == '.zst'
+                   else read_new_lines(db, path, key=key, marks=marks, deadline=deadline))
+            if res is None:
+                continue
+            state, rows = res['state'], []
+            for _, o in res['lines']:
+                try:
+                    row = (_codex_timing(o, state, path) if kind == 'codex'
+                           else _claude_timing(o, state, path, deepseek))
+                    if row:
+                        rows.append(row)
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    skipped += 1
+            db.upsert_turns(rows)
+            res['commit'](state)
+            read += not res.get('paused')
+            skipped += res['skipped']
+        except (OSError, ValueError):
+            skipped += 1
+    report['timing'] = {'files': read, 'waiting': len(files) - read, 'skipped': skipped}
+
+
 def scan_all(db):
     report = {}
-    for name, fn in (("claude", scan_claude), ("codex", scan_codex), ("gemini", scan_gemini)):
+    for name, fn in (("claude", scan_claude), ("codex", scan_codex), ("gemini", scan_gemini),
+                     ("timing", scan_session_timing)):
         try:
             fn(db, report)
         except Exception as e:  # one broken source must not stop the others

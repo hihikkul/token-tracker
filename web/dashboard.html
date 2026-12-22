@@ -340,6 +340,15 @@ svg text { fill: var(--muted); font-family: var(--mono); font-size: 11px; }
 .mhead { font-size: 12px; color: var(--muted); min-height: 24px; cursor: default; }
 .mhead:hover { background: none; }
 
+.session-scroll { overflow-x: auto; max-width: 100%; }
+.session-table { width: 100%; border-collapse: collapse; white-space: nowrap; font-size: 13px; }
+.session-table th, .session-table td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--line); }
+.session-table th { color: var(--muted); font-weight: 400; }
+.session-table :is(th, td):nth-child(n+4) { text-align: right; font-variant-numeric: tabular-nums; }
+.session-table i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 7px; }
+.session-table small { color: var(--muted); }
+#sessions-more { margin-top: 12px; min-height: 44px; }
+
 /* treemap */
 .tm g { cursor: pointer; }
 .tm g:focus-visible { outline: none; }
@@ -545,6 +554,19 @@ svg text { fill: var(--muted); font-family: var(--mono); font-size: 11px; }
     <section class="card" id="proj-card">
       <h2>프로젝트 <small id="proj-sub"></small></h2>
       <div id="proj" style="min-height:300px"></div>
+    </section>
+
+    <section class="card" id="sessions-card">
+      <h2 id="sessions-title">최근 세션 <small>필터에 맞는 세션을 표시하며, 수치는 세션 전체 기준이에요.</small></h2>
+      <div class="session-scroll" id="sessions-scroll" role="region" aria-labelledby="sessions-title" tabindex="0" hidden>
+        <table class="session-table" aria-labelledby="sessions-title">
+          <thead><tr><th scope="col">마지막 사용</th><th scope="col">AI/모델</th><th scope="col">프로젝트</th><th scope="col">토큰</th><th scope="col">비용 (API 환산)</th><th scope="col">캐시율</th><th scope="col">Tok/s</th></tr></thead>
+          <tbody id="sessions-body"></tbody>
+        </table>
+      </div>
+      <div class="empty" id="sessions-state" role="status">세션 기록을 불러오는 중…</div>
+      <button type="button" class="btn" id="sessions-more" aria-controls="sessions-body" hidden>더 보기</button>
+      <p class="sub">‘추정’은 Claude Code에서 쓴 세션이에요. 요청마다 걸린 시간으로 계산해요. 표시가 없는 Codex 속도에는 명령을 실행하고 기다린 시간도 들어가서, 둘을 서로 비교할 수 없어요.</p>
     </section>
 
     <section class="card">
@@ -936,6 +958,55 @@ function mix() {
   box.replaceChildren(svg.node());
 }
 
+// ---------- recent sessions
+let sessionRows = [], sessionLimit = 15, sessionKey = '', sessionSnapshot, sessionRequest = 0;
+const sessionDate = (d) => (d.getFullYear() === new Date().getFullYear() ? '' : d.getFullYear() + '/') + tfmt(d);
+function showSessions(message) {
+  $('sessions-body').replaceChildren(...sessionRows.slice(0, sessionLimit).map((s) => {
+    const tr = el('tr');
+    // a session can span models and projects: name the filtered one, else the main model and latest project
+    const models = s.models.filter(Boolean).sort((a, b) => (b === st.model) - (a === st.model));
+    const model = el('td');
+    const dot = el('i'); dot.style.background = sourceColor(s.source); dot.setAttribute('aria-hidden', 'true');
+    model.append(dot, models[0] || sourceName(s.source));
+    if (models.length > 1) model.append(el('small', '', ` +${models.length - 1}`));
+    model.title = [sourceName(s.source), ...models].join(' · ');
+    const speed = s.tok_per_sec;
+    const speedCell = el('td', '', speed == null ? '—' : speed < .1 ? '<0.1' : speed.toFixed(1));
+    speedCell.title = `측정 ${grp.format(s.measured)}회`;
+    if (speed != null && s.estimated) speedCell.append(el('small', '', ' 추정'));
+    tr.append(el('td', '', sessionDate(new Date(s.end * 1000))), model,
+      el('td', '', st.project || s.project || '—'), el('td', '', tok(s.tokens)), el('td', '', usd(s.cost)),
+      el('td', '', s.cache_hit == null ? '—' : (s.cache_hit * 100).toFixed(1) + '%'), speedCell);
+    return tr;
+  }));
+  $('sessions-scroll').hidden = !sessionRows.length;
+  $('sessions-more').hidden = sessionRows.length <= sessionLimit;
+  $('sessions-state').hidden = !!sessionRows.length;
+  $('sessions-state').textContent = message || '조건에 맞는 세션이 없어요.';
+}
+async function loadSessions() {
+  const params = new URLSearchParams({range: st.range, source: sourceKey(st.tool)});
+  if (st.model) params.set('model', st.model);
+  if (st.project) params.set('project', st.project);
+  const key = params.toString();
+  if (key === sessionKey && sessionSnapshot === DATA) return;
+  if (key !== sessionKey) {
+    sessionKey = key; sessionLimit = 15; sessionRows = []; showSessions('세션 기록을 불러오는 중…');
+  }
+  sessionSnapshot = DATA;
+  const request = ++sessionRequest;
+  try {
+    const response = await fetch('/api/sessions?' + key, {cache: 'no-store'});
+    if (!response.ok) throw new Error(response.status);
+    const rows = await response.json();
+    if (request === sessionRequest) { sessionRows = rows; showSessions(); }
+  } catch (e) {
+    if (request === sessionRequest) { sessionSnapshot = null; showSessions('세션 기록을 불러오지 못했어요.'); }
+  }
+}
+$('sessions-more').onclick = () => { sessionLimit = Math.min(50, sessionLimit + 15); showSessions(); };
+
 // ---------- controls
 function setFilter(kind, v) { st[kind] = v; render(); }
 function chips() {
@@ -958,7 +1029,7 @@ $('themeBtn').onclick = () => {
 };
 addEventListener('hashchange', () => { readHash(); render(); if (st.view === 'rank') loadRanking(); });
 
-function draw() { writeHash(); segs(); chips(); hero(); hours(); daily(); mix(); cumulative(); monthly(); models(); projects(); }
+function draw() { writeHash(); segs(); chips(); hero(); hours(); daily(); mix(); cumulative(); monthly(); models(); projects(); loadSessions(); }
 function render() { applyView(); refreshToolButtons(); limitsView(); ratioView(); unpricedView(); if (st.view !== 'main') return; if (!DATA.daily.length) { showEmpty(); return; } $('main').hidden = false; $('empty-all').hidden = true; draw(); }
 function showEmpty() {
   const box = $('empty-all'), meta = DATA.meta || {};

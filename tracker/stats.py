@@ -122,22 +122,11 @@ def dashboard(db, days=30, sources=None):
     projects = sorted(({"project": k, **v, "sources": sorted(v["sources"])} for k, v in proj.items()),
                       key=lambda x: -x["tokens"])[:12]
 
-    # ---- recent sessions
-    sess = defaultdict(lambda: {"tokens": 0, "cost": 0.0, "start": 1e18, "end": 0,
-                                "models": set(), "calls": 0})
-    for r in db.query(f"SELECT session, source, COALESCE(project,'') AS project, model, "
-                      f"MIN(ts) AS start, MAX(ts) AS end, {PEAK_SQL} AS peak, {_sum_sql()} {base} "
-                      "GROUP BY session, source, project, model, peak", args):
-        s = sess[(r["session"], r["source"], r["project"])]
-        s["tokens"] += _total(r)
-        s["cost"] += _cost(r)
-        s["start"] = min(s["start"], r["start"])
-        s["end"] = max(s["end"], r["end"])
-        s["models"].add(r["model"])
-        s["calls"] += r["calls"]
-    sessions = sorted(({"session": k[0], "source": k[1], "project": k[2], **v,
-                        "models": sorted(v["models"])} for k, v in sess.items()),
-                      key=lambda x: -x["end"])[:25]
+    # ---- recent sessions (legacy, scoped to the selected period)
+    sessions = _session_totals(db.query(
+        f"{_session_select()} {base} GROUP BY session, source, project, model, peak", args), by_project=True)[:25]
+    for s in sessions:
+        s.pop('cache_hit')
 
     # ---- yearly heatmap (always 365 days, selected sources)
     year = {r["d"]: _total(r) for r in db.query(
@@ -162,6 +151,78 @@ def dashboard(db, days=30, sources=None):
         "year": year,
         "coverage": coverage(db, now=now, sources=sources),
     }
+
+
+def _session_select():
+    return ("SELECT session, source, COALESCE(project,'') AS project, model, "
+            f"MIN(ts) AS start, MAX(ts) AS end, {PEAK_SQL} AS peak, {_sum_sql()}")
+
+
+def _session_totals(rows, by_project=False):
+    sessions = {}
+    for r in rows:
+        project = r['project']
+        key = (r['session'], r['source'], project if by_project else None)
+        s = sessions.setdefault(key, dict(session=key[0], source=key[1], project=project,
+                                         tokens=0, cost=0.0, start=r['start'], end=r['end'],
+                                         models=defaultdict(int), calls=0, input_total=0, cache_read=0))
+        if (r['end'], project) >= (s['end'], s['project']):
+            s['project'] = project
+        s['tokens'] += _total(r)
+        s['cost'] += _cost(r)
+        s['start'] = min(s['start'], r['start'])
+        s['end'] = max(s['end'], r['end'])
+        s['models'][r['model'] or ''] += _total(r)
+        s['calls'] += r['calls']
+        s['input_total'] += sum(r[k] or 0 for k in ('input', 'cache_read', 'cache_write'))
+        s['cache_read'] += r['cache_read'] or 0
+    for s in sessions.values():
+        s['models'] = sorted(s['models'], key=lambda m: (-s['models'][m], m))  # most used first
+        denom = s.pop('input_total')
+        cached = s.pop('cache_read')
+        s['cache_hit'] = cached / denom if denom else None
+    return sorted(sessions.values(), key=lambda s: (-s['end'], s['session'] or '', s['source']))
+
+
+def recent_sessions(db, days=30, sources=None, model=None, project=None, now=None):
+    now = time.time() if now is None else now
+    since = _local_midnight(days - 1, now) if days else 0
+    selected = _sources(sources)
+    if not selected:
+        return []
+    ph = ','.join('?' for _ in selected)
+    tests, values = [], []
+    for expr, value in (("COALESCE(m.model,'')", model), ("COALESCE(m.project,'(알 수 없음)')", project)):
+        if value is not None:
+            tests.append(f'{expr} = ?')
+            values.append(value)
+    match = ("AND EXISTS (SELECT 1 FROM records m INDEXED BY idx_records_session "
+             "WHERE m.session = r.session AND m.source = r.source "
+             "AND m.ts <= ? AND " + ' AND '.join(tests) + ')') if tests else ''
+    recent = db.query(f"""
+        SELECT r.session, r.source, MAX(r.ts) AS last FROM records r
+        WHERE r.ts BETWEEN ? AND ? AND r.source IN ({ph}) AND r.session <> ''
+        GROUP BY r.session, r.source HAVING 1 {match}
+        ORDER BY last DESC, r.session, r.source LIMIT 50
+    """, (since, now, *selected, *((now, *values) if tests else ())))
+    if not recent:
+        return []
+    pairs = tuple(v for r in recent for v in (r['session'], r['source']))
+    keys = 'WITH chosen(sid, src) AS (VALUES ' + ','.join('(?,?)' for _ in recent) + ') '
+    join = 'FROM chosen CROSS JOIN {table} ON session = sid AND source = src '
+    rows = db.query(keys + _session_select() + ' ' + join.format(table='records INDEXED BY idx_records_session') +
+                    'WHERE ts <= ? GROUP BY session, source, project, model, peak', (*pairs, now))
+    speeds = {(r['session'], r['source']): r for r in db.query(
+        keys + "SELECT session, source, SUM(output) AS output, SUM(duration_ms) AS ms, COUNT(*) AS measured, "
+        "MAX(uid GLOB 'c:*') AS estimated " + join.format(table='turns') +
+        'WHERE ts <= ? GROUP BY session, source', (*pairs, now))}
+    sessions = _session_totals(rows)
+    for s in sessions:
+        r = speeds.get((s['session'], s['source']), {})
+        s['tok_per_sec'] = 1000 * r['output'] / r['ms'] if r.get('output') and r.get('ms') else None
+        s['measured'] = r.get('measured', 0)
+        s['estimated'] = bool(r.get('estimated'))
+    return sessions
 
 
 def coverage(db, now=None, sources=None):
