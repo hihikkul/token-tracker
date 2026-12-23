@@ -85,6 +85,20 @@ def pace_left(w):
 def needs_signin(src, lim):
     """Claude was set up on this PC but its login can no longer be renewed by itself."""
     return src == "claude" and lim.get("status") in ("relogin", "auth", "expired")
+
+
+SIGNIN_SOON_SEC = 3 * 86400
+
+
+def signin_ends(src, lim):
+    """When a Claude login that still works will end, once that is less than three days away."""
+    end = lim.get("login_until")
+    if src == "claude" and end and not needs_signin(src, lim) and 0 < end - time.time() < SIGNIN_SOON_SEC:
+        t = time.localtime(end)
+        return f"{t.tm_mon}/{t.tm_mday} {t.tm_hour:02d}:{t.tm_min:02d}"
+    return None
+
+
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 STATUS = {
     "no_credentials": "Not signed in on this PC",
@@ -497,7 +511,8 @@ class Widget:
                 spoken.append(f"{short_name(src)} {balance}")
                 sections.append(dict(name=name, color=source_color(src), plan=None, rows=[], notes=[f"잔액 {balance}"]))
                 continue
-            signin = signin or needs_signin(src, lim)
+            ends = signin_ends(src, lim)
+            signin = signin or needs_signin(src, lim) or bool(ends)
             if needs_signin(src, lim) and not connected(lim):
                 entries.append((0, source_color(src), "로그인"))
                 spoken.append(f"{short_name(src)} 로그인 필요")
@@ -520,6 +535,8 @@ class Widget:
                                      notes=[] if rows else ["아직 데이터가 없어요"]))
             if lim.get("status") in ("rate_limited", "offline", "auth", "expired", "relogin", "error"):
                 sections[-1]["notes"].append("새 값을 받지 못해 마지막 값을 보여 줘요")
+            if ends:
+                sections[-1]["notes"].append(f"로그인이 {ends}에 끝나요. 미리 다시 로그인해 주세요.")
         actions = [("signin", "Claude 로그인…")] if signin else []
         actions += [("dashboard", "대시보드 열기"), ("refresh", "새로고침"), ("settings", "설정")]
         offered = getattr(self, "_offered", None)
@@ -1063,6 +1080,10 @@ class Widget:
                         f"From your last Codex use, {hrs // 24}d ago", C["muted"], 8, anchor="w", pady=(3, 0))
             if lim.get("status") in ("rate_limited", "offline", "auth", "expired", "error"):
                 lab(inner, STATUS[lim["status"]], C["muted"], 8, anchor="w", pady=(3, 0))
+            if ends := signin_ends(src, lim):
+                link = lab(inner, f"Sign-in ends {ends}. Sign in again  →", C["ink"], 8, anchor="w", pady=(3, 0))
+                link.configure(cursor="hand2")
+                link.bind("<Button-1>", lambda e: self.sign_in_claude())
         upd = self.engine.snapshot.get("updated")
         lab(inner, f"As of {clock(upd)}" if upd else "Loading…", C["muted"], 8, anchor="w", pady=(10, 0))
 

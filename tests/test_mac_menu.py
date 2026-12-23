@@ -35,6 +35,15 @@ class MenuBarTests(unittest.TestCase):
         self.assertIn('Claude 34% 남음', summary)
         self.assertNotIn('signin', [key for key, _ in actions])
 
+    def test_login_about_to_end_is_announced_with_a_sign_in_action(self):
+        for days, soon in ((2, True), (4, False)):
+            lim = {'status': 'ok', 'windows': [self.window('5시간', 50)], 'login_until': time.time() + days * 86400}
+            entries, sections, actions, _ = self.bar()._menu_bar_data({'claude': lim})
+            self.assertEqual(entries[0][2], '50%')
+            self.assertEqual(any('로그인이' in n for n in sections[0]['notes']), soon)
+            self.assertEqual(actions[0][0] == 'signin', soon)
+        self.assertIsNone(widget.signin_ends('claude', {'status': 'relogin', 'login_until': time.time() + 60}))
+
     def test_sign_in_and_empty_states(self):
         limits = {'claude': {'status': 'relogin'}}
         entries, _, actions, _ = self.bar(limits)._menu_bar_data(limits)

@@ -28,10 +28,11 @@ CLAUDE_OPEN = "Open Claude Code once to renew the sign-in"
 CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 REFRESH_RETRY_SEC = 1800
-# Claude Code's refresh token lasts about 30 days and is replaced on every refresh. Refreshing
-# well before it runs out keeps the login alive for as long as the tracker runs now and then,
-# even if Claude Code itself is not opened for weeks.
+# Claude Code's refresh token lasts about 30 days and is replaced on every refresh. A refresh in
+# its last week may move that end forward, but the server can also keep the original date, so it
+# is tried once a day and not on every round.
 KEEPALIVE_SEC = 7 * 86400
+KEEPALIVE_RETRY_SEC = 86400
 
 
 # `cred_file` below is the credentials file or, on a Mac, paths.ClaudeKeychain
@@ -268,8 +269,11 @@ def fetch_claude(db, force=False):
     refresh_note = None
     can_refresh = cfg.get("refresh_claude_token", True) and (stored is None or cred_file.writable(stored))
     access_due = bool(exp) and exp / 1000 < now + 60
-    keepalive_due = bool(rt_exp) and rt_exp / 1000 < now + KEEPALIVE_SEC
+    keepalive_due = (bool(rt_exp) and rt_exp / 1000 < now + KEEPALIVE_SEC
+                     and now - (db.get_kv("claude_keepalive_at") or 0) >= KEEPALIVE_RETRY_SEC)
     if token and can_refresh and (access_due or keepalive_due):
+        if keepalive_due:
+            db.set_kv("claude_keepalive_at", now)
         new, err = _refresh_claude(cred_file, db)
         if new:
             token, exp = new["accessToken"], new.get("expiresAt")

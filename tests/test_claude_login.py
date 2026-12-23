@@ -94,6 +94,7 @@ class ClaudeLogin(unittest.TestCase):
     def setUp(self):
         self.mode = {}
         getattr(self.limits, "_pending", {}).clear()
+        self.db.set_kv("claude_keepalive_at", 0)
 
     def test_expired_access_token_is_renewed_with_its_expiry_fields(self):
         self.write(expiresAt=int((time.time() - 60) * 1000))
@@ -107,6 +108,21 @@ class ClaudeLogin(unittest.TestCase):
         self.write(refreshTokenExpiresAt=int((time.time() + 3 * 86400) * 1000))
         r, o, _ = self.fetch()
         self.assertEqual(o["refreshToken"], "r2")
+
+    def test_keepalive_runs_once_a_day_when_the_end_does_not_move(self):
+        near = dict(refreshTokenExpiresAt=int((time.time() + 3 * 86400) * 1000))
+        self.write(**near)
+        self.fetch()
+        self.write(**near)  # the server kept the original end date
+        r, _, _ = self.fetch()
+        self.assertEqual((r["status"], len(self.mode["seen"])), ("ok", 1))
+        self.write(expiresAt=1, **near)  # an expired access token is still renewed at once
+        self.fetch()
+        self.assertEqual(len(self.mode["seen"]), 2)
+        self.write(**near)
+        self.db.set_kv("claude_keepalive_at", time.time() - 86401)
+        self.fetch()
+        self.assertEqual(len(self.mode["seen"]), 3)
 
     def test_revoked_token_is_renewed_and_retried(self):
         self.write()

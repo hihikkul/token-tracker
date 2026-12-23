@@ -1271,6 +1271,8 @@ function limitsView() {
         row.append(r, tr); c.append(row);
       }
       if (l.message) c.append(el('div', 'msg', koMessage(l.message)));
+      const loginLeft = src === 'claude' && l.login_until ? l.login_until - Date.now() / 1000 : 0;
+      if (loginLeft > 0 && loginLeft < 3 * 86400) c.append(el('div', 'msg', `로그인이 ${tfmt(new Date(l.login_until * 1000))}에 끝나요. 위젯이나 메뉴 바에서 미리 다시 로그인해 주세요.`));
       if (!a.windows.length && !l.message) c.append(el('div','msg','한도 조회 중…'));
       cards.push(c);
     }
