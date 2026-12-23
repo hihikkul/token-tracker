@@ -5,7 +5,8 @@ Claude : GET https://api.anthropic.com/api/oauth/usage with the OAuth token Clau
          limited per token -> polled at most every few minutes, last good value cached.
          When the stored token has expired (common when Claude Code runs only inside the
          desktop app, which keeps its own login), it is refreshed the same way Claude Code
-         does it and the new pair is written back to the same file, other fields untouched.
+         does it and the new pair is written back to the same place (that file, or the macOS
+         Keychain item), other fields untouched.
 Codex  : read from the rate_limits block Codex writes into its session logs (no network),
          kept per account because one PC can be signed into several.
 Gemini : no usage-limit source available.
@@ -22,7 +23,7 @@ from .collectors import parse_ts, same_quota
 
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
 DEEPSEEK_URL = "https://api.deepseek.com/user/balance"
-CLAUDE_KEYCHAIN_RELOGIN = "Open Claude Code once to renew the sign-in (macOS keychain)"
+CLAUDE_OPEN = "Open Claude Code once to renew the sign-in"
 # Claude Code's public OAuth client (same values the Claude Code CLI uses to refresh its login)
 CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -33,9 +34,16 @@ REFRESH_RETRY_SEC = 1800
 KEEPALIVE_SEC = 7 * 86400
 
 
+# `cred_file` below is the credentials file or, on a Mac, paths.ClaudeKeychain
+def _read_raw(cred_file):
+    if isinstance(cred_file, paths.ClaudeKeychain):
+        return cred_file.read() or {}
+    return json.loads(cred_file.read_text(encoding="utf-8"))
+
+
 def _read_oauth(cred_file):
     try:
-        return json.loads(cred_file.read_text(encoding="utf-8")).get("claudeAiOauth") or {}
+        return _read_raw(cred_file).get("claudeAiOauth") or {}
     except (OSError, ValueError):
         return {}
 
@@ -67,7 +75,7 @@ def _save_oauth(cred_file, fields, base):
     refresh was in flight (MCP logins, other settings) is kept. Returns "saved", "superseded"
     (Claude Code renewed the login itself meanwhile, and its file wins) or "failed"."""
     try:
-        raw = json.loads(cred_file.read_text(encoding="utf-8"))
+        raw = _read_raw(cred_file)
         if not isinstance(raw, dict):
             raise ValueError("not a JSON object")
     except (OSError, ValueError):
@@ -76,6 +84,8 @@ def _save_oauth(cred_file, fields, base):
     if current.get("refreshToken") != base:
         return "superseded"
     raw["claudeAiOauth"] = {**current, **fields}
+    if isinstance(cred_file, paths.ClaudeKeychain):
+        return "saved" if cred_file.write(raw) else "failed"
     tmp = cred_file.with_name(cred_file.name + ".tokentracker.tmp")
     try:
         try:
@@ -226,17 +236,23 @@ def fetch_claude(db, force=False):
     result = {"source": "claude", "checked_at": now, "windows": cached.get("windows", []),
               "fetched_at": cached.get("fetched_at"), "status": "ok", "message": ""}
     cred_file = paths.claude_credentials_file()
-    keychain = None if cred_file else paths.claude_keychain_oauth()
-    if not cred_file and keychain is None:
+    stored = None
+    if not cred_file:
+        try:
+            keychain = paths.claude_keychain()
+            stored = keychain.read() if keychain else None
+        except (OSError, ValueError):  # locked or busy, e.g. right after waking up
+            result.update(status="offline", message="Couldn't read the macOS keychain. Retrying shortly")
+            db.set_kv("claude_limits", result)
+            return result
+        cred_file = keychain if stored and stored.get("claudeAiOauth") else None
+    if not cred_file:
         result.update(status="no_credentials",
                       message="Claude Code login credentials were not found")
         db.set_kv("claude_limits", result)
         return result
-    if keychain is not None:
-        oauth = keychain
-    else:
-        _flush_pending(cred_file)
-        oauth = _current_oauth(cred_file)[0]
+    _flush_pending(cred_file)
+    oauth = _current_oauth(cred_file)[0]
     token = oauth.get("accessToken")
     sub = (oauth.get("subscriptionType") or "").lower()
     if sub:
@@ -250,7 +266,7 @@ def fetch_claude(db, force=False):
     exp = oauth.get("expiresAt")
     rt_exp = oauth.get("refreshTokenExpiresAt")
     refresh_note = None
-    can_refresh = bool(cred_file) and cfg.get("refresh_claude_token", True)
+    can_refresh = cfg.get("refresh_claude_token", True) and (stored is None or cred_file.writable(stored))
     access_due = bool(exp) and exp / 1000 < now + 60
     keepalive_due = bool(rt_exp) and rt_exp / 1000 < now + KEEPALIVE_SEC
     if token and can_refresh and (access_due or keepalive_due):
@@ -264,14 +280,16 @@ def fetch_claude(db, force=False):
     if not token:
         result.update(status="no_credentials", message="No OAuth token (API key login?)")
     elif exp and exp / 1000 < now:
-        if keychain is not None:
-            result.update(status="expired", message=CLAUDE_KEYCHAIN_RELOGIN)
-        elif refresh_note == "relogin" or (rt_exp and rt_exp / 1000 < now):
+        if not can_refresh:
+            result.update(status="relogin", message=CLAUDE_OPEN)
+        elif (refresh_note == "relogin" or (rt_exp and rt_exp / 1000 < now)
+              or (refresh_note == "recent_failure" and cached.get("status") == "relogin")):
             result.update(status="relogin", message="Claude sign-in ended. Right-click → Sign in to Claude")
         else:
             msg = {"offline": "Token refresh failed (check your connection)"}.get(
                 refresh_note, "Login expired. Retrying shortly")
-            result.update(status="expired", message=msg)
+            # it renews by itself: keep the last values, do not ask for a sign-in
+            result.update(status="offline", message=msg)
     else:
         try:
             try:
@@ -301,8 +319,8 @@ def fetch_claude(db, force=False):
                 result["extra"] = {k: extra.get(k) for k in
                                    ("monthly_limit", "used_credits", "utilization")}
         except _Relogin as e:
-            if keychain is not None:
-                result.update(status="relogin", message=CLAUDE_KEYCHAIN_RELOGIN)
+            if not can_refresh:
+                result.update(status="relogin", message=CLAUDE_OPEN)
             elif str(e) == "relogin":
                 result.update(status="relogin", message="Claude sign-in ended. Right-click → Sign in to Claude")
             else:

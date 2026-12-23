@@ -8,6 +8,8 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -119,6 +121,25 @@ class ClaudeLogin(unittest.TestCase):
         self.assertEqual(r["status"], "relogin")
         self.assertEqual(o["refreshToken"], "r1")
 
+    def test_renewal_that_can_wait_shows_last_values_without_a_sign_in(self):
+        from tracker import sources, widget
+        self.write()
+        self.fetch()
+        self.write(expiresAt=1)
+        with patch.object(self.limits, "CLAUDE_TOKEN_URL", "http://127.0.0.1:1/"):  # no connection
+            r, o, _ = self.fetch()
+        self.assertEqual((r["status"], o["refreshToken"]), ("offline", "r1"))
+        self.assertTrue(sources.connected(r))
+        self.assertFalse(widget.needs_signin("claude", r))
+        self.assertEqual(self.fetch()[0]["status"], "ok")
+
+    def test_finished_login_keeps_asking_between_retries(self):
+        self.write(expiresAt=1)
+        self.mode["reject"] = True
+        self.fetch()
+        r = self.limits.fetch_claude(self.db, force=True)  # the retry pause is still running
+        self.assertEqual((r["status"], len(self.mode["seen"])), ("relogin", 1))
+
     def test_refresh_race_with_claude_code_uses_its_new_login(self):
         self.write(expiresAt=int((time.time() - 60) * 1000))
         self.mode.update(reject=True, race=lambda: self.write(accessToken="cc", refreshToken="r9"))
@@ -177,6 +198,86 @@ class ClaudeLogin(unittest.TestCase):
         os.chmod(self.cred, 0o600)
         self.fetch()
         self.assertEqual(os.stat(self.cred).st_mode & 0o777, 0o600)
+
+
+class FakeSecurity:
+    """Stands in for /usr/bin/security with one item."""
+    def __init__(self, raw):
+        self.raw, self.locked, self.read_only, self.calls = raw, False, False, []
+
+    def __call__(self, cmd, input=None, **kw):
+        self.calls.append(cmd)
+        out, code = '', 0
+        if self.locked:
+            code = 36
+        elif self.raw is None:
+            code = 44
+        elif cmd[1] == '-i':
+            if not self.read_only:
+                self.raw = json.loads(bytes.fromhex(input.split('-X "')[1].split('"')[0]))
+        elif cmd[-1] == '-w':
+            out = json.dumps(self.raw) + '\n'
+        else:
+            out = '    "acct"<blob>="tester"\n    "svce"<blob>="Claude Code-credentials"\n'
+        return SimpleNamespace(returncode=code, stdout=out, stderr='')
+
+
+class MacKeychainLogin(ClaudeLogin):
+    """Every file scenario above, plus the Mac ones, with the login in the keychain."""
+    def setUp(self):
+        super().setUp()
+        from tracker import paths
+        self.box = FakeSecurity(None)
+        self.db.set_kv('claude_limits', {})
+        for p in (patch.object(paths.subprocess, 'run', self.box),
+                  patch.object(paths, 'claude_credentials_file', return_value=None),
+                  patch.object(paths, 'claude_keychain', return_value=paths.ClaudeKeychain())):
+            p.start()
+            self.addCleanup(p.stop)
+        self.cred = _BoxFile(self.box)  # instance attribute: the inherited tests now use the keychain
+
+    def test_no_token_in_process_arguments(self):
+        self.write(expiresAt=1)
+        self.assertEqual(self.fetch()[0]['status'], 'ok')
+        self.assertFalse([c for c in self.box.calls if any(t in ' '.join(c) for t in ('r1', 'r2', '-X'))])
+
+    def test_locked_keychain_is_a_pause_not_a_sign_out(self):
+        self.write()
+        self.fetch()
+        self.box.locked = True
+        r = self.limits.fetch_claude(self.db, force=True)
+        self.assertEqual((r['status'], len(r['windows'])), ('offline', 1))
+        self.box.locked, self.box.raw = False, None
+        self.assertEqual(self.limits.fetch_claude(self.db, force=True)['status'], 'no_credentials')
+
+    def test_unsaved_renewal_is_kept_and_saved_later(self):
+        self.write(expiresAt=1)
+        self.box.read_only = True
+        r, stored, _ = self.fetch()
+        self.assertEqual((r['status'], stored['refreshToken']), ('ok', 'r1'))
+        self.box.read_only = False
+        r, stored, raw = self.fetch()
+        self.assertEqual((r['status'], stored['refreshToken'], raw['mcpOAuth']), ('ok', 'r2', {'keep': 1}))
+        self.assertEqual(self.mode['seen'], ['r1'])
+
+    def test_item_too_large_to_save_is_never_renewed(self):
+        self.write(expiresAt=1)
+        self.box.raw['mcpOAuth'] = {'big': 'x' * 3000}
+        self.assertEqual((self.fetch()[0]['status'], self.mode.get('seen')), ('relogin', None))
+
+    def test_private_file_mode_is_kept(self):
+        self.skipTest('files only')
+
+
+class _BoxFile:
+    def __init__(self, box):
+        self.box = box
+
+    def read_text(self, *a, **k):
+        return json.dumps(self.box.raw)
+
+    def write_text(self, text, *a, **k):
+        self.box.raw = json.loads(text)
 
 
 if __name__ == "__main__":

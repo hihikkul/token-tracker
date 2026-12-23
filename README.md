@@ -34,7 +34,7 @@ DeepSeek처럼 다른 AI를 쓴 기록이 로그에 나오면 그 AI도 자동�
 1. [Releases](https://github.com/hihikkul/token-tracker/releases/latest)에서 내 Mac에 맞는 DMG를 받아요 (M1 이후 = `arm64`, Intel = `x86_64`).
 2. 열어서 **Token Tracker**를 Applications로 끌어다 놓고 실행해요.
 3. 서명하지 않은 앱이라 처음엔 "확인되지 않은 개발자" 경고가 떠요. **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**를 누르면 돼요.
-4. Claude Code 로그인 정보는 키체인에 있어서, 처음에 키체인 접근을 물어보면 **허용**을 눌러 주세요 (한도 조회용, 읽기만 해요).
+4. Claude Code 로그인 정보는 키체인에 있어서, 처음에 키체인 접근을 물어보면 **허용**을 눌러 주세요 (한도 조회용이고, 로그인이 만료되면 Claude Code처럼 갱신해서 같은 자리에 저장해요).
 
 기존 사용자는 자동 업데이트 기능이 들어간 버전까지 **DMG를 한 번 직접 설치**해야 해요. 그다음부터는 앱과 설치 폴더에 쓰기 권한이 있으면(예: 관리자 계정의 `/Applications`) 위젯이 새 버전을 받아 설치하고 다시 열어요. 자동 업데이트를 꺼 두면 **Check for Updates**로 직접 시작할 수 있어요.
 
@@ -173,7 +173,7 @@ Ollama 서버가 다른 주소에서 실행 중이면 트래커를 시작할 때
 
 | 도구 | 사용량 | 한도 |
 |---|---|---|
-| Claude Code | `~/.claude/projects/**/*.jsonl` | `api.anthropic.com/api/oauth/usage` (Claude Code 로그인 토큰 사용, 만료되면 갱신. Mac 키체인 로그인은 읽기만) |
+| Claude Code | `~/.claude/projects/**/*.jsonl` | `api.anthropic.com/api/oauth/usage` (Claude Code 로그인 토큰 사용, 만료되면 갱신. Mac은 키체인 로그인을 갱신) |
 | Codex | `~/.codex/sessions`, `archived_sessions` | 같은 로그의 `rate_limits` (네트워크 사용 안 함, 요금제별로 표시) |
 | Gemini CLI | `~/.gemini/tmp/*/chats/*.json` | Gemini CLI 로그인 정보로 Google 모델별 잔여 한도 조회 |
 | Antigravity | `~/.gemini/antigravity*`에서 토큰 수가 있는 기록만 | 실행 중인 앱의 로컬 서버에서 모델별 잔여 한도 조회 |
@@ -214,7 +214,7 @@ Ollama 서버가 다른 주소에서 실행 중이면 트래커를 시작할 때
 
 - Claude 한도 엔드포인트는 비공식이라 바뀌면 한도 표시가 멈출 수 있어요 (사용량 집계는 계속 됨).
 - Claude 한도는 Claude Code 로그인을 빌려 조회해요. 로그인은 몇 시간마다 갱신되고, 갱신 열쇠(refresh token)는 약 30일 동안 안 쓰면 끝나요. 트래커가 켜져 있는 동안 Claude Code와 같은 방식으로 계속 갱신해 두기 때문에, Claude Code CLI를 오래 안 써도 로그인이 유지돼요 (남은 기간이 7일 아래로 내려가면 미리 갱신). 갱신할 때는 Claude Code가 그사이 바꾼 내용을 지우지 않도록 파일을 다시 읽어 로그인 부분만 고쳐 써요.
-- Mac은 로그인 정보가 키체인에 있어서 트래커가 읽기만 하고 갱신하지 않아요. 위젯에 갱신이 필요하다고 뜨면 Claude Code를 한 번 열어 주세요.
+- Mac은 로그인 정보가 키체인에 있어요. 트래커가 만료된 로그인을 갱신해 같은 항목에 저장하고, 다른 곳에는 따로 저장하지 않아요. `security` 도구로 안전하게 저장할 수 없을 만큼 항목이 크면 갱신하지 않으니, 그때는 Claude Code를 한 번 열어 주세요.
 - PC를 30일 넘게 꺼 뒀거나 다른 곳에서 로그아웃해서 로그인이 끝나면, 위젯에 **Claude · Sign in**이 떠요. 누르면 터미널에서 `claude auth login`이 열리고, 로그인을 마치면 몇 분 안에 한도가 다시 보여요. 이 동작을 끄려면 설정에 `"refresh_claude_token": false`.
 
 ## 라이선스

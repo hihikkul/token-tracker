@@ -1,6 +1,7 @@
 """Where things live: source log folders, app data folder, config."""
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -63,18 +64,69 @@ def claude_credentials_file():
     return None
 
 
-def claude_keychain_oauth():
-    """macOS: Claude Code keeps its login in the Keychain instead of .credentials.json."""
-    if sys.platform != "darwin":
-        return None
-    try:
-        r = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
-                           capture_output=True, text=True, timeout=10)
-        if r.returncode == 0 and r.stdout.strip():
-            return json.loads(r.stdout).get("claudeAiOauth") or {}
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return None
+class ClaudeKeychain:
+    """macOS: Claude Code keeps its login in the Keychain instead of .credentials.json.
+    Read and written with the same `security` tool Claude Code uses, so its access rules stay."""
+    SERVICE = "Claude Code-credentials"
+    MAX_LINE = 4000  # `security -i` reads its command line into a 4 KB buffer
+
+    def __str__(self):
+        return "keychain:" + self.SERVICE
+
+    @staticmethod
+    def _security(*args, **kw):
+        try:
+            return subprocess.run(["security", *args], capture_output=True, text=True, timeout=10, **kw)
+        except subprocess.SubprocessError as e:
+            raise OSError("keychain did not answer") from e
+
+    def read(self):
+        """The stored JSON, or None when there is no such item. OSError/ValueError: could not read."""
+        r = self._security("find-generic-password", "-s", self.SERVICE, "-w")
+        if r.returncode == 44:  # errSecItemNotFound
+            return None
+        text = r.stdout.strip()
+        if r.returncode or not text:
+            raise OSError("keychain is not readable right now")
+        try:
+            raw = json.loads(text)
+        except ValueError:
+            raw = json.loads(bytes.fromhex(text))  # how `security` prints non-ASCII data
+        if not isinstance(raw, dict):
+            raise ValueError("not a JSON object")
+        return raw
+
+    def _command(self, raw):
+        """The update command, or None when it cannot be written safely."""
+        r = self._security("find-generic-password", "-s", self.SERVICE)
+        account = re.search(r'^\s*"acct"<blob>="([\w.@+ -]+)"$', r.stdout, re.M)
+        if r.returncode or not account:
+            return None
+        line = (f'add-generic-password -U -a "{account[1]}" -s "{self.SERVICE}" '
+                f'-X "{json.dumps(raw).encode().hex()}"\n')
+        return line if len(line) <= self.MAX_LINE else None
+
+    def writable(self, raw):
+        """Checked before a renewal spends the old login; the margin allows for longer tokens."""
+        try:
+            return self._command({**raw, "_": "x" * 200}) is not None
+        except OSError:
+            return False
+
+    def write(self, raw):
+        """Replace the stored JSON; true only when it reads back the same."""
+        try:
+            line = self._command(raw)
+            if line is None:
+                return False
+            self._security("-i", input=line)  # stdin: arguments are visible to other processes
+            return self.read() == raw
+        except (OSError, ValueError):
+            return False
+
+
+def claude_keychain():
+    return ClaudeKeychain() if sys.platform == "darwin" else None
 
 
 def clauderipple_home() -> Path:

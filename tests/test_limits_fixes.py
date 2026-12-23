@@ -212,33 +212,26 @@ class LimitsFixes(unittest.TestCase):
             antigravity.assert_called_once_with()
 
     def _keychain_fetch(self, oauth):
+        """A Mac whose keychain item cannot be updated: read only, never renewed."""
+        keychain = paths.ClaudeKeychain()
         with patch.object(paths, 'claude_credentials_file', return_value=None), \
-             patch.object(paths, 'claude_keychain_oauth', return_value=oauth), \
-             patch.object(limits, '_refresh_claude') as refresh, \
-             patch.object(limits, '_save_oauth') as save:
+             patch.object(paths, 'claude_keychain', return_value=keychain), \
+             patch.object(keychain, 'read', return_value={'claudeAiOauth': oauth}), \
+             patch.object(keychain, 'writable', return_value=False), \
+             patch.object(keychain, 'write') as write, \
+             patch.object(limits, '_refresh_claude') as refresh:
             result = limits.fetch_claude(self.db, force=True)
             refresh.assert_not_called()
-            save.assert_not_called()
+            write.assert_not_called()
         return result
 
-    def test_expired_keychain_login_asks_to_open_claude_code_without_refresh(self):
-        for rt_exp in (time.time() - 60, time.time() + 86400):
-            with self.subTest(refresh_expiry=rt_exp):
-                result = self._keychain_fetch({'accessToken': 'old', 'refreshToken': 'r1',
-                    'expiresAt': (time.time() - 60) * 1000, 'refreshTokenExpiresAt': rt_exp * 1000})
-                self.assertEqual(result['status'], 'expired')
-                self.assertEqual(result['message'], 'Open Claude Code once to renew the sign-in (macOS keychain)')
-                self.assertNotIn('Retrying', result['message'])
-        self.assertEqual(self.server.requests, [])
-
-    def test_revoked_keychain_login_asks_to_open_claude_code_without_refresh(self):
-        for code in (401, 403):
+    def test_keychain_login_that_cannot_be_saved_asks_to_open_claude_code(self):
+        for code, minutes in ((200, -1), (401, 60), (403, 60)):
             with self.subTest(code=code):
                 self.server.code = code
                 result = self._keychain_fetch({'accessToken': 'old', 'refreshToken': 'r1',
-                    'expiresAt': (time.time() + 3600) * 1000})
-                self.assertEqual(result['status'], 'relogin')
-                self.assertEqual(result['message'], 'Open Claude Code once to renew the sign-in (macOS keychain)')
+                    'expiresAt': (time.time() + minutes * 60) * 1000})
+                self.assertEqual((result['status'], result['message']), ('relogin', limits.CLAUDE_OPEN))
 
     def test_claude_extra_budget_and_non_window_usage_never_become_windows(self):
         self.server.body = {'five_hour': {'utilization': 35}, 'seven_day': {'utilization': 10},
