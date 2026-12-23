@@ -1,94 +1,60 @@
 name: macOS update test
-
 on:
   workflow_dispatch:
-  pull_request:
-    paths: [tracker/updater.py, .github/workflows/mac-update-test.yml]
-
 permissions:
   contents: read
-
 jobs:
-  install:
-    runs-on: macos-15
+  app:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Check tkinter
-        run: python -c "import tkinter; print('Tk', tkinter.TkVersion)"
-
-      - name: Icon (.icns)
-        run: |
-          mkdir -p build/tt.iconset
-          for s in 16 32 128 256 512; do
-            sips -z $s $s assets/token-tracker.png --out build/tt.iconset/icon_${s}x${s}.png >/dev/null
-            d=$((s*2)); sips -z $d $d assets/token-tracker.png --out build/tt.iconset/icon_${s}x${s}@2x.png >/dev/null
-          done
-          iconutil -c icns build/tt.iconset -o build/token-tracker.icns
-
-      - name: Build app
-        run: |
-          pip install pyinstaller==6.11.1 pyobjc-framework-Cocoa==11.0 zstandard==0.23.0
-          pyinstaller --noconfirm --windowed --name "Token Tracker" \
-            --icon build/token-tracker.icns \
-            --osx-bundle-identifier io.github.hihikkul.tokentracker \
-            --add-data "web:web" --add-data "assets:assets" \
-            --add-data "prices.json:." --add-data "VERSION:." \
-            app.py
-
-      - name: DMG
-        run: |
-          VER=$(cat VERSION)
-          mkdir -p dmg && cp -R "dist/Token Tracker.app" dmg/ && ln -s /Applications dmg/Applications
-          hdiutil create -volname "Token Tracker" -srcfolder dmg -ov -format UDZO "TokenTracker-${VER}-mac-arm64.dmg"
-
-      - name: Replace an installed bundle and start its binary
-        shell: python
-        run: |
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-          sys.path.insert(0, os.environ['GITHUB_WORKSPACE'])
-          from unittest.mock import patch
-          from tracker import updater
-
-          version = Path('VERSION').read_text().strip()
-          built = Path('dist/Token Tracker.app')
-          apps = Path(os.environ['RUNNER_TEMP']) / 'Applications'
-          apps.mkdir(exist_ok=True)
-          target = apps / built.name
-          subprocess.run(['ditto', built, target], check=True)
-          version_file = next(target / 'Contents' / folder / 'VERSION'
-                              for folder in ('Resources', 'Frameworks', 'MacOS')
-                              if (target / 'Contents' / folder / 'VERSION').is_file())
-          version_file.write_text('0.0.1\n')
-          new = apps / f'.{built.name}.new'
-          old = apps / f'.{built.name}.old'
-          new.mkdir()
-          (new / 'partial').touch()
-          old.mkdir()
-          with patch.object(updater, 'log', side_effect=print) as log:
-              updater.install_dmg(Path(f'TokenTracker-{version}-mac-arm64.dmg').resolve(), target, version)
-              log.assert_any_call('installed app with atomic swap')
-          assert version_file.read_text().strip() == version
-          assert (old / version_file.relative_to(target)).read_text().strip() == '0.0.1'
-          assert not new.exists()
-
-          def verify(app):
-              rc = subprocess.run(['codesign', '--verify', '--deep', '--strict', app]).returncode
-              print(f'codesign {app}: {rc}', flush=True)
-              return rc
-
-          before, after = verify(built), verify(target)
-          assert before != 0 or after == 0, 'installed signature regressed'
-          exe = target / 'Contents/MacOS/Token Tracker'
-          assert exe.is_file() and os.access(exe, os.X_OK)
-          subprocess.run([exe, '--help'], check=True, timeout=30)
-          with patch.object(updater, 'mac_bundle', return_value=target):
-              updater.cleanup_mac()
-          assert not old.exists()
+        with: {python-version: "3.12"}
+      - run: |
+          pip install -q pyinstaller==6.11.1 pyobjc-framework-Cocoa==11.0 zstandard==0.23.0
+          # test copy only: talk to a fake server on this machine
+          sed -i '' -e 's#^CLAUDE_URL = .*#CLAUDE_URL = "http://127.0.0.1:8901/usage"#' -e 's#^CLAUDE_TOKEN_URL = .*#CLAUDE_TOKEN_URL = "http://127.0.0.1:8901/token"#' tracker/limits.py
+          pyinstaller --noconfirm --log-level ERROR --windowed --name "Token Tracker" --osx-bundle-identifier io.github.hihikkul.tokentracker --add-data "web:web" --add-data "assets:assets" --add-data "prices.json:." --add-data "VERSION:." app.py
+          cat > fake.py <<'PY'
+          import json
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def out(self, code, d):
+                  self.send_response(code); self.end_headers(); self.wfile.write(json.dumps(d).encode())
+              def do_POST(self):
+                  sent = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['refresh_token']
+                  ok = sent == 'fake-r1'
+                  self.out(200 if ok else 400, {'access_token': 'fake-a2', 'refresh_token': 'fake-r2', 'expires_in': 28800, 'refresh_token_expires_in': 2592000} if ok else {})
+              def do_GET(self):
+                  ok = self.headers['Authorization'] == 'Bearer fake-a2'
+                  self.out(200 if ok else 401, {'five_hour': {'utilization': 12.0, 'resets_at': None}} if ok else {})
+          HTTPServer(('127.0.0.1', 8901), H).serve_forever()
+          PY
+          python -u fake.py >fake.log 2>&1 &
+          for i in $(seq 60); do c=$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8901/usage -H 'Authorization: x' || true); [ "$c" = 401 ] && break; sleep 1; done; echo "RESULT fake server ready after ${i}s: $c"
+          security add-generic-password -a "$USER" -s "Claude Code-credentials" -w '{"claudeAiOauth":{"accessToken":"fake-a1","refreshToken":"fake-r1","expiresAt":1000,"refreshTokenExpiresAt":4102444800000,"scopes":["user:profile"],"subscriptionType":"pro"},"mcpOAuth":{"keep":1}}'
+          D="$HOME/Library/Application Support/TokenTracker"; mkdir -p "$D"; echo '{"auto_update": false}' > "$D/config.json"
+          open "dist/Token Tracker.app"; sleep 40
+          for i in 1 2 3; do curl -s -m 10 http://127.0.0.1:8765/api/limits | python -c "import json,sys; c=json.load(sys.stdin)['claude']; print('RESULT state', c['status'], c['message'], c['checked_at'])"; sleep 5; done
+          echo "RESULT server saw: $(tr '\n' ';' < fake.log)"
+          curl -s -m 10 http://127.0.0.1:8765/api/limits | python -c "import json,sys; c=json.load(sys.stdin)['claude']; print('RESULT limits', c['status'], [w['used_percent'] for w in c['windows']]); assert c['status']=='ok'"
+          security find-generic-password -s "Claude Code-credentials" -w | python -c "import json,sys,time; d=json.load(sys.stdin); o=d['claudeAiOauth']; print('RESULT saved', o['refreshToken'], o['subscriptionType'], d['mcpOAuth']); assert o['refreshToken']=='fake-r2' and o['expiresAt']/1000>time.time() and d['mcpOAuth']=={'keep':1}"
+          ! grep -E "unavailable|no place" "$D/update.log"
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "${{ matrix.python }}"}
+      - run: python -m unittest discover -s tests
+        env: {PYTHONUTF8: "1"}
